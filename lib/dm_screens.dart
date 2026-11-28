@@ -1,0 +1,353 @@
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/material.dart';
+
+import 'dm_service.dart';
+import 'chat_screen.dart'; // 👈 အသစ်ရေးထားတဲ့ ChatScreen ကို ခေါ်ဖို့ ထည့်ပါ
+
+const _dmBackground = Color(0xFF0B0D17);
+const _dmCard = Color(0xFF151827);
+const _dmPurple = Color(0xFF8B5CF6);
+
+class DmInboxPage extends StatefulWidget {
+  const DmInboxPage({super.key});
+
+  @override
+  State<DmInboxPage> createState() => _DmInboxPageState();
+}
+
+class _DmInboxPageState extends State<DmInboxPage> {
+  final _service = DmService();
+  final _usernameController = TextEditingController();
+  PublicProfile? _foundProfile;
+  bool _searching = false;
+  bool _openingChat = false;
+  String? _searchMessage;
+
+  @override
+  void dispose() {
+    _usernameController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _searchUser() async {
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _searching = true;
+      _foundProfile = null;
+      _searchMessage = null;
+    });
+    try {
+      final profile = await _service.findByUsername(_usernameController.text);
+      if (!mounted) return;
+      setState(() {
+        _foundProfile = profile;
+        _searchMessage = profile == null ? 'ဒီ username နဲ့ အကောင့်မတွေ့ပါ။' : null;
+      });
+    } on FormatException catch (e) {
+      if (mounted) setState(() => _searchMessage = e.message);
+    } catch (_) {
+      if (mounted) setState(() => _searchMessage = 'ရှာမရပါ။ Internet နဲ့ Firestore Rules ကိုစစ်ပါ။');
+    } finally {
+      if (mounted) setState(() => _searching = false);
+    }
+  }
+
+  Future<void> _openChat(PublicProfile profile) async {
+    setState(() => _openingChat = true);
+    try {
+      final chatId = await _service.openOrCreateChat(profile.uid);
+      if (!mounted) return;
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          // 👇 ဒီနေရာမှာ DmChatPage အစား ChatScreen ကို ပြောင်းသုံးထားပါတယ်
+          builder: (_) => ChatScreen(
+            chatId: chatId,
+            otherUid: profile.uid,
+            otherUserName: profile.displayName,
+            otherUserPhoto: profile.photoUrl ?? '',
+          ),
+        ),
+      );
+    } catch (_) {
+      if (mounted) _showMessage('Chat ဖွင့်မရပါ။ Sign in နဲ့ Firestore Rules ကိုစစ်ပါ။');
+    } finally {
+      if (mounted) setState(() => _openingChat = false);
+    }
+  }
+
+  void _showMessage(String text) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: _dmBackground,
+      appBar: AppBar(
+        backgroundColor: _dmBackground,
+        foregroundColor: Colors.white,
+        title: const Text('စကားဝိုင်းများ', style: TextStyle(fontWeight: FontWeight.w700)),
+      ),
+      body: SafeArea(
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    'Username နဲ့ရှာပါ',
+                    style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _usernameController,
+                          style: const TextStyle(color: Colors.white),
+                          textInputAction: TextInputAction.search,
+                          onSubmitted: (_) => _searchUser(),
+                          decoration: InputDecoration(
+                            hintText: '@username',
+                            hintStyle: const TextStyle(color: Colors.white38),
+                            prefixIcon: const Icon(Icons.alternate_email, color: Colors.white54),
+                            filled: true,
+                            fillColor: _dmCard,
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(15),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 9),
+                      SizedBox(
+                        height: 52,
+                        child: FilledButton(
+                          onPressed: _searching ? null : _searchUser,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: _dmPurple,
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
+                          ),
+                          child: _searching
+                              ? const SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                                )
+                              : const Icon(Icons.search),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (_searchMessage != null) ...[
+                    const SizedBox(height: 9),
+                    Text(_searchMessage!, style: const TextStyle(color: Color(0xFFFF9A9A))),
+                  ],
+                  if (_foundProfile != null) ...[
+                    const SizedBox(height: 11),
+                    _ProfileResultCard(
+                      profile: _foundProfile!,
+                      busy: _openingChat,
+                      onMessage: () => _openChat(_foundProfile!),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const Divider(color: Colors.white12, height: 1),
+            const Padding(
+              padding: EdgeInsets.fromLTRB(18, 16, 18, 8),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  'မကြာသေးမီက စကားဝိုင်းများ',
+                  style: TextStyle(color: Colors.white70, fontWeight: FontWeight.w600),
+                ),
+              ),
+            ),
+            Expanded(
+              child: StreamBuilder<List<QueryDocumentSnapshot<Map<String, dynamic>>>>(
+                stream: _service.watchMyChats(),
+                builder: (context, snapshot) {
+                  if (snapshot.hasError) {
+                    return const _EmptyState(
+                      icon: Icons.cloud_off_outlined,
+                      text: 'စကားဝိုင်းများ မဖွင့်နိုင်ပါ။ Firestore Rules ကိုစစ်ပါ။',
+                    );
+                  }
+                  if (!snapshot.hasData) {
+                    return const Center(child: CircularProgressIndicator(color: _dmPurple));
+                  }
+                  final chats = snapshot.data!;
+                  if (chats.isEmpty) {
+                    return const _EmptyState(
+                      icon: Icons.forum_outlined,
+                      text: 'စကားဝိုင်း မရှိသေးပါ။ Username နဲ့ လူတစ်ယောက်ကို ရှာပြီး စတင်စကားပြောပါ။',
+                    );
+                  }
+                  return ListView.separated(
+                    padding: const EdgeInsets.fromLTRB(14, 4, 14, 20),
+                    itemCount: chats.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 8),
+                    itemBuilder: (context, index) {
+                      final chat = chats[index];
+                      final ids = (chat.data()['participantIds'] as List<dynamic>?)
+                              ?.whereType<String>()
+                              .toList() ??
+                          <String>[];
+                      final otherIds = ids.where((uid) => uid != _service.currentUid).toList();
+                      if (otherIds.isEmpty) return const SizedBox.shrink();
+                      final otherUid = otherIds.first;
+
+                      return FutureBuilder<PublicProfile?>(
+                        future: _service.getPublicProfile(otherUid),
+                        builder: (context, profileSnapshot) {
+                          final profile = profileSnapshot.data;
+                          final data = chat.data();
+                          final preview = (data['lastMessage'] as String?) ?? 'စကားဝိုင်းကို စတင်ပါ';
+                          return ListTile(
+                            onTap: profile == null
+                                ? null
+                                : () => Navigator.of(context).push(
+                                      MaterialPageRoute<void>(
+                                        // 👇 ဒီနေရာမှာလည်း ChatScreen ကို ပြောင်းသုံးထားပါတယ်
+                                        builder: (_) => ChatScreen(
+                                          chatId: chat.id,
+                                          otherUserName: profile.displayName,
+                                          otherUid: profile.uid,
+                                          otherUserPhoto: profile.photoUrl ?? '',
+                                        ),
+                                      ),
+                                    ),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(17)),
+                            tileColor: _dmCard,
+                            leading: _Avatar(
+                              name: profile?.displayName ?? '?',
+                              imageUrl: profile?.photoUrl,
+                            ),
+                            title: Text(
+                              profile?.displayName ?? 'အသုံးပြုသူ',
+                              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700),
+                            ),
+                            subtitle: Text(
+                              profile == null ? 'အကောင့်အချက်အလက် ဖတ်နေသည်…' : '@${profile.username} · $preview',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(color: Colors.white54),
+                            ),
+                            trailing: const Icon(Icons.chevron_right, color: Colors.white38),
+                          );
+                        },
+                      );
+                    },
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ProfileResultCard extends StatelessWidget {
+  const _ProfileResultCard({
+    required this.profile,
+    required this.busy,
+    required this.onMessage,
+  });
+
+  final PublicProfile profile;
+  final bool busy;
+  final VoidCallback onMessage;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(13),
+      decoration: BoxDecoration(
+        color: _dmCard,
+        borderRadius: BorderRadius.circular(17),
+        border: Border.all(color: _dmPurple.withOpacity(0.35)),
+      ),
+      child: Row(
+        children: [
+          _Avatar(name: profile.displayName, imageUrl: profile.photoUrl),
+          const SizedBox(width: 11),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(profile.displayName,
+                    style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700)),
+                Text('@${profile.username} · ${profile.sukaId}',
+                    style: const TextStyle(color: Colors.white54, fontSize: 12)),
+              ],
+            ),
+          ),
+          FilledButton.tonalIcon(
+            onPressed: busy ? null : onMessage,
+            icon: busy
+                ? const SizedBox(
+                    width: 15,
+                    height: 15,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.chat_bubble_outline, size: 17),
+            label: const Text('စကားပြောမယ်'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _Avatar extends StatelessWidget {
+  const _Avatar({required this.name, this.imageUrl});
+
+  final String name;
+  final String? imageUrl;
+
+  @override
+  Widget build(BuildContext context) {
+    final initial = name.trim().isEmpty ? 'S' : String.fromCharCode(name.runes.first).toUpperCase();
+    return CircleAvatar(
+      radius: 23,
+      backgroundColor: _dmPurple.withOpacity(0.24),
+      backgroundImage: imageUrl == null || imageUrl!.isEmpty
+          ? null
+          : NetworkImage(imageUrl!),
+      child: imageUrl == null || imageUrl!.isEmpty
+          ? Text(initial, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800))
+          : null,
+    );
+  }
+}
+
+class _EmptyState extends StatelessWidget {
+  const _EmptyState({required this.icon, required this.text});
+
+  final IconData icon;
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: Colors.white38, size: 42),
+            const SizedBox(height: 12),
+            Text(text, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white54, height: 1.45)),
+          ],
+        ),
+      ),
+    );
+  }
+}
