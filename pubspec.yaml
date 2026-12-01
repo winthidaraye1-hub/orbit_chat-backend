@@ -30,6 +30,8 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  flutter_localizations:
+    sdk: flutter
 
   # The following adds the Cupertino Icons font to your application.
   # Use with the CupertinoIcons class for iOS style icons.
@@ -39,7 +41,7 @@ dependencies:
   firebase_auth: ^7.0.1
   cloud_firestore: ^7.1.0
   image_picker: ^1.2.4
-  video_player: ^2.8.0
+  video_player: ^2.14.1
   record: ^6.1.2
   just_audio: ^0.10.6
   path_provider: ^2.1.4  # ဖုန်းထဲမှာ ယာယီသိမ်းဖို့
@@ -47,6 +49,7 @@ dependencies:
   permission_handler: ^11.3.1
   firebase_messaging: ^17.0.1 # FCM အတွက်
   flutter_local_notifications: ^18.0.1 # Foreground မှာ Notification ပြဖို့
+  share_plus: ^13.3.1
   
   
 
@@ -112,3 +115,5 @@ flutter_launcher_icons:
   ios: true
   image_path: "assets/app_icon.png"
   min_sdk_android: 36
+  adaptive_icon_background: "#FFFFFF"  # နောက်ခံအရောင်
+  adaptive_icon_foreground: "app_icon.png" # ရှေ့ကပုံ

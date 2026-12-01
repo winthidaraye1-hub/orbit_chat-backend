@@ -2,11 +2,12 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 
 import 'dm_service.dart';
-import 'chat_screen.dart'; // 👈 အသစ်ရေးထားတဲ့ ChatScreen ကို ခေါ်ဖို့ ထည့်ပါ
+import 'chat_screen.dart';
+import 'app_language.dart';
+import 'app_theme.dart';
 
 const _dmBackground = Color(0xFF0B0D17);
 const _dmCard = Color(0xFF151827);
-const _dmPurple = Color(0xFF8B5CF6);
 
 class DmInboxPage extends StatefulWidget {
   const DmInboxPage({super.key});
@@ -41,12 +42,25 @@ class _DmInboxPageState extends State<DmInboxPage> {
       if (!mounted) return;
       setState(() {
         _foundProfile = profile;
-        _searchMessage = profile == null ? 'ဒီ username နဲ့ အကောင့်မတွေ့ပါ။' : null;
+        _searchMessage = profile == null
+            ? appText(
+                context,
+                'No account found for this username.',
+                'ဒီ username နဲ့ အကောင့်မတွေ့ပါ။',
+              )
+            : null;
       });
     } on FormatException catch (e) {
       if (mounted) setState(() => _searchMessage = e.message);
     } catch (_) {
-      if (mounted) setState(() => _searchMessage = 'ရှာမရပါ။ Internet နဲ့ Firestore Rules ကိုစစ်ပါ။');
+      if (mounted)
+        setState(
+          () => _searchMessage = appText(
+            context,
+            'Could not search. Check your internet connection and Firestore rules.',
+            'ရှာမရပါ။ Internet နဲ့ Firestore Rules ကိုစစ်ပါ။',
+          ),
+        );
     } finally {
       if (mounted) setState(() => _searching = false);
     }
@@ -59,7 +73,6 @@ class _DmInboxPageState extends State<DmInboxPage> {
       if (!mounted) return;
       await Navigator.of(context).push(
         MaterialPageRoute<void>(
-          // 👇 ဒီနေရာမှာ DmChatPage အစား ChatScreen ကို ပြောင်းသုံးထားပါတယ်
           builder: (_) => ChatScreen(
             chatId: chatId,
             otherUid: profile.uid,
@@ -69,10 +82,106 @@ class _DmInboxPageState extends State<DmInboxPage> {
         ),
       );
     } catch (_) {
-      if (mounted) _showMessage('Chat ဖွင့်မရပါ။ Sign in နဲ့ Firestore Rules ကိုစစ်ပါ။');
+      if (mounted) {
+        _showMessage(
+          appText(
+            context,
+            'Could not open chat. Check sign-in and Firestore rules.',
+            'Chat ဖွင့်မရပါ။ Sign in နဲ့ Firestore Rules ကိုစစ်ပါ။',
+          ),
+        );
+      }
     } finally {
       if (mounted) setState(() => _openingChat = false);
     }
+  }
+
+  // 👇 စကားဝိုင်း (Chat) နဲ့ စာတွေကို ဖျက်တဲ့ Function အသစ်
+  Future<void> _deleteChat(String chatId) async {
+    try {
+      final chatRef = FirebaseFirestore.instance
+          .collection('chats')
+          .doc(chatId);
+
+      // ၁။ စာတွေ (Messages) ကို အရင်ဖျက်မယ်
+      final messages = await chatRef.collection('messages').get();
+      for (var doc in messages.docs) {
+        await doc.reference.delete();
+      }
+
+      // ၂။ စကားဝိုင်း Document ကို ဖျက်မယ်
+      await chatRef.delete();
+
+      // ၃။ အောင်မြင်ကြောင်း အသိပေးမယ်
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              appText(
+                context,
+                'Chat and messages deleted.',
+                'စကားဝိုင်းနှင့် စာများကို ဖျက်လိုက်ပါပြီ။',
+              ),
+            ),
+            backgroundColor: appGreen,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              appText(context, 'Could not delete: $e', 'ဖျက်၍ မရပါ။ $e'),
+            ),
+            backgroundColor: appRed,
+          ),
+        );
+      }
+    }
+  }
+
+  // 👇 ဖိထားရင် ပေါ်လာမယ့် Menu
+  void _showDeleteMenu(String chatId, String chatName) {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: _dmCard,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (context) {
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.all(16.0),
+                child: Text(
+                  chatName,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+              const Divider(color: Colors.white12),
+              ListTile(
+                leading: const Icon(Icons.delete_outline, color: appRed),
+                title: Text(
+                  appText(context, 'Delete chat', 'စကားဝိုင်း ဖျက်မည်'),
+                  style: const TextStyle(color: appRed),
+                ),
+                onTap: () {
+                  Navigator.pop(context); // Menu ကို ပိတ်
+                  _deleteChat(chatId); // ဖျက်တဲ့ Function ကို ခေါ်
+                },
+              ),
+            ],
+          ),
+        );
+      },
+    );
   }
 
   void _showMessage(String text) {
@@ -86,7 +195,10 @@ class _DmInboxPageState extends State<DmInboxPage> {
       appBar: AppBar(
         backgroundColor: _dmBackground,
         foregroundColor: Colors.white,
-        title: const Text('စကားဝိုင်းများ', style: TextStyle(fontWeight: FontWeight.w700)),
+        title: Text(
+          appText(context, 'Chats', 'စကားဝိုင်းများ'),
+          style: TextStyle(fontWeight: FontWeight.w700),
+        ),
       ),
       body: SafeArea(
         child: Column(
@@ -96,9 +208,17 @@ class _DmInboxPageState extends State<DmInboxPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  const Text(
-                    'Username နဲ့ရှာပါ',
-                    style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w700),
+                  Text(
+                    appText(
+                      context,
+                      'Find people by username',
+                      'Username နဲ့ရှာပါ',
+                    ),
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 17,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                   const SizedBox(height: 10),
                   Row(
@@ -112,7 +232,10 @@ class _DmInboxPageState extends State<DmInboxPage> {
                           decoration: InputDecoration(
                             hintText: '@username',
                             hintStyle: const TextStyle(color: Colors.white38),
-                            prefixIcon: const Icon(Icons.alternate_email, color: Colors.white54),
+                            prefixIcon: const Icon(
+                              Icons.alternate_email,
+                              color: Colors.white54,
+                            ),
                             filled: true,
                             fillColor: _dmCard,
                             border: OutlineInputBorder(
@@ -128,14 +251,19 @@ class _DmInboxPageState extends State<DmInboxPage> {
                         child: FilledButton(
                           onPressed: _searching ? null : _searchUser,
                           style: FilledButton.styleFrom(
-                            backgroundColor: _dmPurple,
-                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
+                            backgroundColor: appYellow,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(15),
+                            ),
                           ),
                           child: _searching
                               ? const SizedBox(
                                   width: 20,
                                   height: 20,
-                                  child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.white,
+                                  ),
                                 )
                               : const Icon(Icons.search),
                         ),
@@ -144,7 +272,10 @@ class _DmInboxPageState extends State<DmInboxPage> {
                   ),
                   if (_searchMessage != null) ...[
                     const SizedBox(height: 9),
-                    Text(_searchMessage!, style: const TextStyle(color: Color(0xFFFF9A9A))),
+                    Text(
+                      _searchMessage!,
+                      style: const TextStyle(color: appRed),
+                    ),
                   ],
                   if (_foundProfile != null) ...[
                     const SizedBox(height: 11),
@@ -158,13 +289,16 @@ class _DmInboxPageState extends State<DmInboxPage> {
               ),
             ),
             const Divider(color: Colors.white12, height: 1),
-            const Padding(
-              padding: EdgeInsets.fromLTRB(18, 16, 18, 8),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 16, 18, 8),
               child: Align(
                 alignment: Alignment.centerLeft,
                 child: Text(
-                  'မကြာသေးမီက စကားဝိုင်းများ',
-                  style: TextStyle(color: Colors.white70, fontWeight: FontWeight.w600),
+                  appText(context, 'Recent chats', 'မကြာသေးမီက စကားဝိုင်းများ'),
+                  style: TextStyle(
+                    color: Colors.white70,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ),
@@ -173,19 +307,29 @@ class _DmInboxPageState extends State<DmInboxPage> {
                 stream: _service.watchMyChats(),
                 builder: (context, snapshot) {
                   if (snapshot.hasError) {
-                    return const _EmptyState(
+                    return _EmptyState(
                       icon: Icons.cloud_off_outlined,
-                      text: 'စကားဝိုင်းများ မဖွင့်နိုင်ပါ။ Firestore Rules ကိုစစ်ပါ။',
+                      text: appText(
+                        context,
+                        'Could not load chats. Check Firestore rules.',
+                        'စကားဝိုင်းများ မဖွင့်နိုင်ပါ။ Firestore Rules ကိုစစ်ပါ။',
+                      ),
                     );
                   }
                   if (!snapshot.hasData) {
-                    return const Center(child: CircularProgressIndicator(color: _dmPurple));
+                    return const Center(
+                      child: CircularProgressIndicator(color: appYellow),
+                    );
                   }
                   final chats = snapshot.data!;
                   if (chats.isEmpty) {
-                    return const _EmptyState(
+                    return _EmptyState(
                       icon: Icons.forum_outlined,
-                      text: 'စကားဝိုင်း မရှိသေးပါ။ Username နဲ့ လူတစ်ယောက်ကို ရှာပြီး စတင်စကားပြောပါ။',
+                      text: appText(
+                        context,
+                        'No chats yet. Search for someone by username to start a conversation.',
+                        'စကားဝိုင်း မရှိသေးပါ။ Username နဲ့ လူတစ်ယောက်ကို ရှာပြီး စတင်စကားပြောပါ။',
+                      ),
                     );
                   }
                   return ListView.separated(
@@ -194,11 +338,14 @@ class _DmInboxPageState extends State<DmInboxPage> {
                     separatorBuilder: (_, __) => const SizedBox(height: 8),
                     itemBuilder: (context, index) {
                       final chat = chats[index];
-                      final ids = (chat.data()['participantIds'] as List<dynamic>?)
+                      final ids =
+                          (chat.data()['participantIds'] as List<dynamic>?)
                               ?.whereType<String>()
                               .toList() ??
                           <String>[];
-                      final otherIds = ids.where((uid) => uid != _service.currentUid).toList();
+                      final otherIds = ids
+                          .where((uid) => uid != _service.currentUid)
+                          .toList();
                       if (otherIds.isEmpty) return const SizedBox.shrink();
                       final otherUid = otherIds.first;
 
@@ -207,38 +354,69 @@ class _DmInboxPageState extends State<DmInboxPage> {
                         builder: (context, profileSnapshot) {
                           final profile = profileSnapshot.data;
                           final data = chat.data();
-                          final preview = (data['lastMessage'] as String?) ?? 'စကားဝိုင်းကို စတင်ပါ';
-                          return ListTile(
-                            onTap: profile == null
-                                ? null
-                                : () => Navigator.of(context).push(
+                          final preview =
+                              (data['lastMessage'] as String?) ??
+                              appText(
+                                context,
+                                'Start a conversation',
+                                'စကားဝိုင်းကို စတင်ပါ',
+                              );
+                          final displayName =
+                              profile?.displayName ??
+                              appText(context, 'User', 'အသုံးပြုသူ');
+
+                          return InkWell(
+                            onLongPress: () =>
+                                _showDeleteMenu(chat.id, displayName),
+                            borderRadius: BorderRadius.circular(17),
+                            child: ListTile(
+                              onTap: profile == null
+                                  ? null
+                                  : () => Navigator.of(context).push(
                                       MaterialPageRoute<void>(
-                                        // 👇 ဒီနေရာမှာလည်း ChatScreen ကို ပြောင်းသုံးထားပါတယ်
                                         builder: (_) => ChatScreen(
                                           chatId: chat.id,
                                           otherUserName: profile.displayName,
                                           otherUid: profile.uid,
-                                          otherUserPhoto: profile.photoUrl ?? '',
+                                          otherUserPhoto:
+                                              profile.photoUrl ?? '',
                                         ),
                                       ),
                                     ),
-                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(17)),
-                            tileColor: _dmCard,
-                            leading: _Avatar(
-                              name: profile?.displayName ?? '?',
-                              imageUrl: profile?.photoUrl,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(17),
+                              ),
+                              tileColor: _dmCard,
+                              leading: _Avatar(
+                                name: profile?.displayName ?? '?',
+                                imageUrl: profile?.photoUrl,
+                                // 👇 isOnline ကို ဒီနေရာမှာ ထည့်ပါ
+                                isOnline: profile?.isOnline ?? false,
+                              ),
+                              title: Text(
+                                displayName,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              subtitle: Text(
+                                profile == null
+                                    ? appText(
+                                        context,
+                                        'Loading profile…',
+                                        'အကောင့်အချက်အလက် ဖတ်နေသည်…',
+                                      )
+                                    : '@${profile.username} · $preview',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(color: Colors.white54),
+                              ),
+                              trailing: const Icon(
+                                Icons.chevron_right,
+                                color: Colors.white38,
+                              ),
                             ),
-                            title: Text(
-                              profile?.displayName ?? 'အသုံးပြုသူ',
-                              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700),
-                            ),
-                            subtitle: Text(
-                              profile == null ? 'အကောင့်အချက်အလက် ဖတ်နေသည်…' : '@${profile.username} · $preview',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(color: Colors.white54),
-                            ),
-                            trailing: const Icon(Icons.chevron_right, color: Colors.white38),
                           );
                         },
                       );
@@ -272,20 +450,32 @@ class _ProfileResultCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: _dmCard,
         borderRadius: BorderRadius.circular(17),
-        border: Border.all(color: _dmPurple.withOpacity(0.35)),
+        border: Border.all(color: appYellow.withValues(alpha: 0.35)),
       ),
       child: Row(
         children: [
-          _Avatar(name: profile.displayName, imageUrl: profile.photoUrl),
+          _Avatar(
+            name: profile.displayName,
+            imageUrl: profile.photoUrl,
+            isOnline: profile
+                .isOnline, // 👈 Search လုပ်တဲ့အခါပါ ပြချင်ရင် ဒီမှာထည့်ပါ
+          ),
           const SizedBox(width: 11),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(profile.displayName,
-                    style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700)),
-                Text('@${profile.username} · ${profile.sukaId}',
-                    style: const TextStyle(color: Colors.white54, fontSize: 12)),
+                Text(
+                  profile.displayName,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                Text(
+                  '@${profile.username} · ${profile.sukaId}',
+                  style: const TextStyle(color: Colors.white54, fontSize: 12),
+                ),
               ],
             ),
           ),
@@ -298,7 +488,7 @@ class _ProfileResultCard extends StatelessWidget {
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
                 : const Icon(Icons.chat_bubble_outline, size: 17),
-            label: const Text('စကားပြောမယ်'),
+            label: Text(appText(context, 'Message', 'စကားပြောမယ်')),
           ),
         ],
       ),
@@ -307,23 +497,52 @@ class _ProfileResultCard extends StatelessWidget {
 }
 
 class _Avatar extends StatelessWidget {
-  const _Avatar({required this.name, this.imageUrl});
+  const _Avatar({required this.name, this.imageUrl, this.isOnline = false});
 
   final String name;
   final String? imageUrl;
+  final bool isOnline; // 👈 အွန်လိုင်းရှိမရှိ သိဖို့ ထည့်ထားတယ်
 
   @override
   Widget build(BuildContext context) {
-    final initial = name.trim().isEmpty ? 'S' : String.fromCharCode(name.runes.first).toUpperCase();
-    return CircleAvatar(
-      radius: 23,
-      backgroundColor: _dmPurple.withOpacity(0.24),
-      backgroundImage: imageUrl == null || imageUrl!.isEmpty
-          ? null
-          : NetworkImage(imageUrl!),
-      child: imageUrl == null || imageUrl!.isEmpty
-          ? Text(initial, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800))
-          : null,
+    final initial = name.trim().isEmpty
+        ? 'S'
+        : String.fromCharCode(name.runes.first).toUpperCase();
+
+    return Stack(
+      children: [
+        CircleAvatar(
+          radius: 23,
+          backgroundColor: appYellow.withValues(alpha: 0.24),
+          backgroundImage: imageUrl == null || imageUrl!.isEmpty
+              ? null
+              : NetworkImage(imageUrl!),
+          child: imageUrl == null || imageUrl!.isEmpty
+              ? Text(
+                  initial,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w800,
+                  ),
+                )
+              : null,
+        ),
+        // 👇 အွန်လိုင်းအစက်လေး ပြသခြင်း
+        Positioned(
+          bottom: 0,
+          right: 0,
+          child: Container(
+            width: 14,
+            height: 14,
+            decoration: BoxDecoration(
+              // isOnline ဖြစ်ရင် အစိမ်းရောင်၊ မဟုတ်ရင် အမဲ/အမှောင်ရောင်
+              color: isOnline ? appGreen : const Color(0xFF4B5563),
+              shape: BoxShape.circle,
+              border: Border.all(color: _dmBackground, width: 2),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -344,7 +563,11 @@ class _EmptyState extends StatelessWidget {
           children: [
             Icon(icon, color: Colors.white38, size: 42),
             const SizedBox(height: 12),
-            Text(text, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white54, height: 1.45)),
+            Text(
+              text,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white54, height: 1.45),
+            ),
           ],
         ),
       ),

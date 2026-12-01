@@ -3,14 +3,14 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
+import 'app_language.dart';
+import 'app_theme.dart';
+
 class AiLine {
   final String role;
   final String text;
 
-  const AiLine({
-    required this.role,
-    required this.text,
-  });
+  const AiLine({required this.role, required this.text});
 }
 
 class AiChatPage extends StatefulWidget {
@@ -40,10 +40,10 @@ class _AiChatPageState extends State<AiChatPage> {
   bool _sending = false;
 
   final List<Map<String, String>> _modes = const [
-    {'id': 'general', 'label': 'အထွေထွေ'},
-    {'id': 'writing', 'label': 'စာရေးကူညီ'},
-    {'id': 'study', 'label': 'လေ့လာရေး'},
-    {'id': 'translate', 'label': 'ဘာသာပြန်'},
+    {'id': 'general'},
+    {'id': 'writing'},
+    {'id': 'study'},
+    {'id': 'translate'},
   ];
 
   Future<void> _sendMessage([String? suggestedText]) async {
@@ -66,10 +66,12 @@ class _AiChatPageState extends State<AiChatPage> {
             body: jsonEncode({
               'mode': _mode,
               'messages': _messages
-                  .map((message) => {
-                        'role': message.role,
-                        'content': message.text,
-                      })
+                  .map(
+                    (message) => {
+                      'role': message.role,
+                      'content': message.text,
+                    },
+                  )
                   .toList(),
             }),
           )
@@ -98,7 +100,8 @@ class _AiChatPageState extends State<AiChatPage> {
         _messages.add(
           const AiLine(
             role: 'assistant',
-            text: 'တောင်းပန်ပါတယ်။ ချိတ်ဆက်မှုမှာ အခက်အခဲရှိနေပါတယ်။ '
+            text:
+                'တောင်းပန်ပါတယ်။ ချိတ်ဆက်မှုမှာ အခက်အခဲရှိနေပါတယ်။ '
                 'Backend server အလုပ်လုပ်နေသလား စစ်ဆေးပြီး ပြန်ကြိုးစားပါ။',
           ),
         );
@@ -136,7 +139,7 @@ class _AiChatPageState extends State<AiChatPage> {
       appBar: AppBar(
         title: const Row(
           children: [
-            Icon(Icons.auto_awesome, color: Color(0xFFB7A1FF)),
+            Icon(Icons.auto_awesome, color: appYellow),
             SizedBox(width: 9),
             Text('Suka AI'),
           ],
@@ -151,11 +154,17 @@ class _AiChatPageState extends State<AiChatPage> {
               padding: const EdgeInsets.symmetric(horizontal: 12),
               children: _modes.map((mode) {
                 final selected = _mode == mode['id'];
+                final label = switch (mode['id']) {
+                  'writing' => appText(context, 'Writing', 'စာရေးကူညီ'),
+                  'study' => appText(context, 'Study', 'လေ့လာရေး'),
+                  'translate' => appText(context, 'Translate', 'ဘာသာပြန်'),
+                  _ => appText(context, 'General', 'အထွေထွေ'),
+                };
 
                 return Padding(
                   padding: const EdgeInsets.only(right: 8),
                   child: ChoiceChip(
-                    label: Text(mode['label']!),
+                    label: Text(label),
                     selected: selected,
                     onSelected: (_) {
                       setState(() => _mode = mode['id']!);
@@ -172,12 +181,16 @@ class _AiChatPageState extends State<AiChatPage> {
               itemCount: _messages.length + (_sending ? 1 : 0),
               itemBuilder: (context, index) {
                 if (_sending && index == _messages.length) {
-                  return const Align(
+                  return Align(
                     alignment: Alignment.centerLeft,
                     child: Padding(
                       padding: EdgeInsets.all(12),
                       child: Text(
-                        'Suka AI စဉ်းစားနေသည်...',
+                        appText(
+                          context,
+                          'Suka AI is thinking...',
+                          'Suka AI စဉ်းစားနေသည်...',
+                        ),
                         style: TextStyle(color: Colors.white70),
                       ),
                     ),
@@ -188,8 +201,9 @@ class _AiChatPageState extends State<AiChatPage> {
                 final isUser = message.role == 'user';
 
                 return Align(
-                  alignment:
-                      isUser ? Alignment.centerRight : Alignment.centerLeft,
+                  alignment: isUser
+                      ? Alignment.centerRight
+                      : Alignment.centerLeft,
                   child: Container(
                     constraints: const BoxConstraints(maxWidth: 310),
                     margin: const EdgeInsets.only(bottom: 10),
@@ -198,9 +212,7 @@ class _AiChatPageState extends State<AiChatPage> {
                       vertical: 12,
                     ),
                     decoration: BoxDecoration(
-                      color: isUser
-                          ? const Color(0xFF7653E8)
-                          : const Color(0xFF191D2B),
+                      color: isUser ? appGreen : const Color(0xFF191D2B),
                       borderRadius: BorderRadius.circular(18),
                     ),
                     child: Text(message.text),
@@ -216,9 +228,27 @@ class _AiChatPageState extends State<AiChatPage> {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  _promptChip('ဒီနေ့အတွက် အစီအစဉ်ဆွဲပေးပါ'),
-                  _promptChip('ဒီစာကို ပိုသဘာဝကျအောင် ပြင်ပေးပါ'),
-                  _promptChip('ဒီအကြောင်းကို လွယ်လွယ်ရှင်းပြပါ'),
+                  _promptChip(
+                    appText(
+                      context,
+                      'Help me plan my day',
+                      'ဒီနေ့အတွက် အစီအစဉ်ဆွဲပေးပါ',
+                    ),
+                  ),
+                  _promptChip(
+                    appText(
+                      context,
+                      'Make this sound more natural',
+                      'ဒီစာကို ပိုသဘာဝကျအောင် ပြင်ပေးပါ',
+                    ),
+                  ),
+                  _promptChip(
+                    appText(
+                      context,
+                      'Explain this simply',
+                      'ဒီအကြောင်းကို လွယ်လွယ်ရှင်းပြပါ',
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -236,7 +266,11 @@ class _AiChatPageState extends State<AiChatPage> {
                       textInputAction: TextInputAction.send,
                       onSubmitted: (_) => _sendMessage(),
                       decoration: InputDecoration(
-                        hintText: 'Suka AI ကို မေးပါ...',
+                        hintText: appText(
+                          context,
+                          'Ask Suka AI...',
+                          'Suka AI ကို မေးပါ...',
+                        ),
                         filled: true,
                         fillColor: const Color(0xFF191D2B),
                         border: OutlineInputBorder(

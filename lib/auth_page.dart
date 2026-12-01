@@ -5,6 +5,9 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 
+import 'app_language.dart';
+import 'app_theme.dart';
+
 class AuthPage extends StatefulWidget {
   const AuthPage({super.key, this.onLoginSuccess});
 
@@ -20,7 +23,8 @@ class _AuthPageState extends State<AuthPage> {
   final _username = TextEditingController();
   final _email = TextEditingController();
   final _password = TextEditingController();
-  final _confirmPassword = TextEditingController(); // 👈 Confirm Password Controller အသစ်
+  final _confirmPassword =
+      TextEditingController(); // 👈 Confirm Password Controller အသစ်
 
   bool _isSignUp = true;
   bool _hidePassword = true;
@@ -30,9 +34,6 @@ class _AuthPageState extends State<AuthPage> {
 
   static const _background = Color(0xFF0B0D17);
   static const _panel = Color(0xFF151827);
-  static const _violet = Color(0xFF8B5CF6);
-  static const _mint = Color(0xFF34D399);
-
   @override
   void dispose() {
     _displayName.dispose();
@@ -76,14 +77,8 @@ class _AuthPageState extends State<AuthPage> {
           if (idSnapshot.exists) throw const _SukaIdCollision();
 
           final now = Timestamp.now();
-          transaction.set(usernameRef, {
-            'uid': uid,
-            'createdAt': now,
-          });
-          transaction.set(sukaIdRef, {
-            'uid': uid,
-            'createdAt': now,
-          });
+          transaction.set(usernameRef, {'uid': uid, 'createdAt': now});
+          transaction.set(sukaIdRef, {'uid': uid, 'createdAt': now});
           transaction.set(userRef, {
             'uid': uid,
             'displayName': name,
@@ -117,7 +112,8 @@ class _AuthPageState extends State<AuthPage> {
     final data = privateDoc.data()!;
     await firestore.collection('publicProfiles').doc(user.uid).set({
       'uid': user.uid,
-      'displayName': data['displayName'] ?? user.displayName ?? 'SukaChat user',
+      'displayName':
+          data['displayName'] ?? user.displayName ?? 'BoAungDin user',
       'username': data['username'],
       'sukaId': data['sukaId'],
       'createdAt': data['createdAt'] ?? Timestamp.now(),
@@ -140,7 +136,13 @@ class _AuthPageState extends State<AuthPage> {
       if (_isSignUp) {
         // 👇 စကားဝှက် နှစ်ခု တူမတူ အရင်စစ်ပါ
         if (_password.text != _confirmPassword.text) {
-          throw const FormatException('စကားဝှက် နှစ်ခု မတူညီပါ။ ပြန်စစ်ပါ။');
+          throw FormatException(
+            appText(
+              context,
+              'Passwords do not match.',
+              'စကားဝှက် နှစ်ခု မတူညီပါ။ ပြန်စစ်ပါ။',
+            ),
+          );
         }
 
         final credential = await FirebaseAuth.instance
@@ -163,35 +165,86 @@ class _AuthPageState extends State<AuthPage> {
           _username.clear();
           _password.clear();
           _confirmPassword.clear(); // 👈 ဒါကို ထည့်ပါ
-          _success = 'အကောင့်ဖွင့်ပြီးပါပြီ။ ယခု အကောင့်ဝင်နိုင်ပါပြီ။';
+          _success = appText(
+            context,
+            'Account created. You can now sign in.',
+            'အကောင့်ဖွင့်ပြီးပါပြီ။ ယခု အကောင့်ဝင်နိုင်ပါပြီ။',
+          );
         });
       } else {
-        final credential = await FirebaseAuth.instance.signInWithEmailAndPassword(
-          email: email,
-          password: password,
-        );
+        final credential = await FirebaseAuth.instance
+            .signInWithEmailAndPassword(email: email, password: password);
         await _ensurePublicProfile(credential.user!);
         widget.onLoginSuccess?.call();
       }
     } on _UsernameTaken {
-      if (mounted) setState(() => _error = 'ဒီ username ကို အသုံးပြုပြီးသားပါ။ တခြားတစ်ခုရွေးပါ။');
+      if (mounted) {
+        setState(
+          () => _error = appText(
+            context,
+            'That username is already taken. Choose another.',
+            'ဒီ username ကို အသုံးပြုပြီးသားပါ။ တခြားတစ်ခုရွေးပါ။',
+          ),
+        );
+      }
     } on _SukaIdCollision {
-      if (mounted) setState(() => _error = 'ID ဖန်တီးမရသေးပါ။ ထပ်မံကြိုးစားပါ။');
+      if (mounted) {
+        setState(
+          () => _error = appText(
+            context,
+            'Could not create an ID. Please try again.',
+            'ID ဖန်တီးမရသေးပါ။ ထပ်မံကြိုးစားပါ။',
+          ),
+        );
+      }
     } on FormatException catch (e) {
       if (mounted) setState(() => _error = e.message);
     } on FirebaseAuthException catch (e) {
-      if (mounted) setState(() => _error = switch (e.code) {
-            'email-already-in-use' => 'ဒီအီးမေးလ်နဲ့ အကောင့်ရှိပြီးသားပါ။',
-            'invalid-email' => 'အီးမေးလ်လိပ်စာကို စစ်ဆေးပါ။',
-            'weak-password' => 'အနည်းဆုံး ၆ လုံးရှိတဲ့ password သုံးပါ။',
-            'user-not-found' || 'wrong-password' || 'invalid-credential' =>
+      if (mounted)
+        setState(
+          () => _error = switch (e.code) {
+            'email-already-in-use' => appText(
+              context,
+              'An account already exists for this email.',
+              'ဒီအီးမေးလ်နဲ့ အကောင့်ရှိပြီးသားပါ။',
+            ),
+            'invalid-email' => appText(
+              context,
+              'Check your email address.',
+              'အီးမေးလ်လိပ်စာကို စစ်ဆေးပါ။',
+            ),
+            'weak-password' => appText(
+              context,
+              'Use a password with at least 6 characters.',
+              'အနည်းဆုံး ၆ လုံးရှိတဲ့ password သုံးပါ။',
+            ),
+            'user-not-found' ||
+            'wrong-password' ||
+            'invalid-credential' => appText(
+              context,
+              'Incorrect email or password.',
               'အီးမေးလ် သို့မဟုတ် password မှားနေပါတယ်။',
-            'network-request-failed' => 'အင်တာနက်ချိတ်ဆက်မှုကို စစ်ဆေးပါ။',
-            _ => e.message ?? 'ဝင်ရောက်မှု မအောင်မြင်ပါ။ ထပ်ကြိုးစားပါ။',
-          });
+            ),
+            'network-request-failed' => appText(
+              context,
+              'Check your internet connection.',
+              'အင်တာနက်ချိတ်ဆက်မှုကို စစ်ဆေးပါ။',
+            ),
+            _ =>
+              e.message ??
+                  appText(
+                    context,
+                    'Sign in failed. Please try again.',
+                    'ဝင်ရောက်မှု မအောင်မြင်ပါ။ ထပ်ကြိုးစားပါ။',
+                  ),
+          },
+        );
     } on FirebaseException catch (e) {
       if (mounted) {
-        setState(() => _error = 'Firebase အမှား (${e.code}): ${e.message ?? 'အသေးစိတ်မရှိပါ။'}');
+        setState(
+          () => _error =
+              'Firebase အမှား (${e.code}): ${e.message ?? 'အသေးစိတ်မရှိပါ။'}',
+        );
       }
     } catch (e) {
       if (mounted) setState(() => _error = 'နည်းပညာဆိုင်ရာ အမှား: $e');
@@ -218,11 +271,11 @@ class _AuthPageState extends State<AuthPage> {
       ),
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(16),
-        borderSide: const BorderSide(color: _violet, width: 1.4),
+        borderSide: const BorderSide(color: appYellow, width: 1.4),
       ),
       errorBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(16),
-        borderSide: const BorderSide(color: Colors.redAccent),
+        borderSide: const BorderSide(color: appRed),
       ),
     );
   }
@@ -268,7 +321,7 @@ class _AuthPageState extends State<AuthPage> {
               height: 260,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: _violet.withOpacity(0.13),
+                color: appYellow.withValues(alpha: 0.13),
               ),
             ),
           ),
@@ -288,13 +341,13 @@ class _AuthPageState extends State<AuthPage> {
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(22),
                             gradient: const LinearGradient(
-                              colors: [_violet, Color(0xFF5B8CFF)],
+                              colors: [appYellow, appGreen, appRed],
                               begin: Alignment.topLeft,
                               end: Alignment.bottomRight,
                             ),
                             boxShadow: [
                               BoxShadow(
-                                color: _violet.withOpacity(0.28),
+                                color: appYellow.withValues(alpha: 0.28),
                                 blurRadius: 25,
                                 offset: const Offset(0, 10),
                               ),
@@ -302,14 +355,14 @@ class _AuthPageState extends State<AuthPage> {
                           ),
                           child: const Icon(
                             Icons.forum_rounded,
-                            color: Colors.white,
+                            color: Color(0xFF0B0D17),
                             size: 32,
                           ),
                         ),
                       ),
                       const SizedBox(height: 20),
-                      const Text(
-                        'SukaChat',
+                      Text(
+                        'BoAungDin',
                         textAlign: TextAlign.center,
                         style: TextStyle(
                           color: Colors.white,
@@ -321,8 +374,16 @@ class _AuthPageState extends State<AuthPage> {
                       const SizedBox(height: 7),
                       Text(
                         _isSignUp
-                            ? 'သင့်အတွက် ကိုယ်ပိုင်နေရာလေး စတင်ဖန်တီးပါ'
-                            : 'သင့်စကားဝိုင်းဆီ ပြန်လာပါ',
+                            ? appText(
+                                context,
+                                'Create your own space',
+                                'သင့်အတွက် ကိုယ်ပိုင်နေရာလေး စတင်ဖန်တီးပါ',
+                              )
+                            : appText(
+                                context,
+                                'Welcome back to your conversations',
+                                'သင့်စကားဝိုင်းဆီ ပြန်လာပါ',
+                              ),
                         textAlign: TextAlign.center,
                         style: const TextStyle(color: Colors.white60),
                       ),
@@ -332,7 +393,9 @@ class _AuthPageState extends State<AuthPage> {
                         decoration: BoxDecoration(
                           color: const Color(0xFF101321).withOpacity(0.94),
                           borderRadius: BorderRadius.circular(26),
-                          border: Border.all(color: Colors.white.withOpacity(0.07)),
+                          border: Border.all(
+                            color: Colors.white.withOpacity(0.07),
+                          ),
                         ),
                         child: Form(
                           key: _formKey,
@@ -342,23 +405,35 @@ class _AuthPageState extends State<AuthPage> {
                               Row(
                                 children: [
                                   Expanded(
-                                    child: _tabButton('အကောင့်ဖွင့်ရန်', _isSignUp, () {
-                                      setState(() {
-                                        _isSignUp = true;
-                                        _error = null;
-                                        _success = null;
-                                      });
-                                    }),
+                                    child: _tabButton(
+                                      appText(
+                                        context,
+                                        'Sign up',
+                                        'အကောင့်ဖွင့်ရန်',
+                                      ),
+                                      _isSignUp,
+                                      () {
+                                        setState(() {
+                                          _isSignUp = true;
+                                          _error = null;
+                                          _success = null;
+                                        });
+                                      },
+                                    ),
                                   ),
                                   const SizedBox(width: 8),
                                   Expanded(
-                                    child: _tabButton('ဝင်ရန်', !_isSignUp, () {
-                                      setState(() {
-                                        _isSignUp = false;
-                                        _error = null;
-                                        _success = null;
-                                      });
-                                    }),
+                                    child: _tabButton(
+                                      appText(context, 'Sign in', 'ဝင်ရန်'),
+                                      !_isSignUp,
+                                      () {
+                                        setState(() {
+                                          _isSignUp = false;
+                                          _error = null;
+                                          _success = null;
+                                        });
+                                      },
+                                    ),
                                   ),
                                 ],
                               ),
@@ -366,15 +441,27 @@ class _AuthPageState extends State<AuthPage> {
                               if (_isSignUp) ...[
                                 _field(
                                   controller: _displayName,
-                                  label: 'ပြသမည့်အမည်',
+                                  label: appText(
+                                    context,
+                                    'Display name',
+                                    'ပြသမည့်အမည်',
+                                  ),
                                   icon: Icons.badge_outlined,
                                   autofillHints: const [AutofillHints.name],
                                   validator: (value) {
                                     if (value == null || value.trim().isEmpty) {
-                                      return 'ပြသမည့်အမည် ထည့်ပါ။';
+                                      return appText(
+                                        context,
+                                        'Enter a display name.',
+                                        'ပြသမည့်အမည် ထည့်ပါ။',
+                                      );
                                     }
                                     if (value.trim().length > 40) {
-                                      return 'အမည်ကို စာလုံး ၄၀ ထက်မကျော်စေပါနှင့်။';
+                                      return appText(
+                                        context,
+                                        'Name must be 40 characters or fewer.',
+                                        'အမည်ကို စာလုံး ၄၀ ထက်မကျော်စေပါနှင့်။',
+                                      );
                                     }
                                     return null;
                                   },
@@ -384,11 +471,21 @@ class _AuthPageState extends State<AuthPage> {
                                   controller: _username,
                                   label: 'Username',
                                   icon: Icons.alternate_email,
-                                  helperText: 'အက္ခရာ၊ နံပါတ်၊ _ ကိုသုံးပါ (၃–၂၀ လုံး)',
+                                  helperText: appText(
+                                    context,
+                                    'Use 3–20 letters, numbers, or underscores.',
+                                    'အက္ခရာ၊ နံပါတ်၊ _ ကိုသုံးပါ (၃–၂၀ လုံး)',
+                                  ),
                                   validator: (value) {
                                     final handle = value?.trim() ?? '';
-                                    if (!RegExp(r'^[a-zA-Z0-9_]{3,20}$').hasMatch(handle)) {
-                                      return '၃–၂၀ လုံး၊ အင်္ဂလိပ်အက္ခရာ/နံပါတ်/_ သာသုံးပါ။';
+                                    if (!RegExp(
+                                      r'^[a-zA-Z0-9_]{3,20}$',
+                                    ).hasMatch(handle)) {
+                                      return appText(
+                                        context,
+                                        'Use 3–20 letters, numbers, or underscores.',
+                                        '၃–၂၀ လုံး၊ အင်္ဂလိပ်အက္ခရာ/နံပါတ်/_ သာသုံးပါ။',
+                                      );
                                     }
                                     return null;
                                   },
@@ -397,14 +494,20 @@ class _AuthPageState extends State<AuthPage> {
                               ],
                               _field(
                                 controller: _email,
-                                label: 'အီးမေးလ်',
+                                label: appText(context, 'Email', 'အီးမေးလ်'),
                                 icon: Icons.email_outlined,
                                 keyboardType: TextInputType.emailAddress,
                                 autofillHints: const [AutofillHints.email],
                                 validator: (value) {
                                   final email = value?.trim() ?? '';
-                                  if (!RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(email)) {
-                                    return 'မှန်ကန်တဲ့ အီးမေးလ်လိပ်စာ ထည့်ပါ။';
+                                  if (!RegExp(
+                                    r'^[^@\s]+@[^@\s]+\.[^@\s]+$',
+                                  ).hasMatch(email)) {
+                                    return appText(
+                                      context,
+                                      'Enter a valid email address.',
+                                      'မှန်ကန်တဲ့ အီးမေးလ်လိပ်စာ ထည့်ပါ။',
+                                    );
                                   }
                                   return null;
                                 },
@@ -412,23 +515,31 @@ class _AuthPageState extends State<AuthPage> {
                               const SizedBox(height: 14),
                               _field(
                                 controller: _password,
-                                label: 'စကားဝှက်',
+                                label: appText(context, 'Password', 'စကားဝှက်'),
                                 icon: Icons.lock_outline,
                                 obscureText: _hidePassword,
                                 autofillHints: _isSignUp
                                     ? const [AutofillHints.newPassword]
                                     : const [AutofillHints.password],
                                 suffix: IconButton(
-                                  onPressed: () => setState(() => _hidePassword = !_hidePassword),
+                                  onPressed: () => setState(
+                                    () => _hidePassword = !_hidePassword,
+                                  ),
                                   icon: Icon(
-                                    _hidePassword ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+                                    _hidePassword
+                                        ? Icons.visibility_outlined
+                                        : Icons.visibility_off_outlined,
                                     color: Colors.white54,
                                   ),
                                 ),
                                 validator: (value) {
                                   final password = value ?? '';
                                   if (password.length < 6) {
-                                    return 'စကားဝှက် အနည်းဆုံး ၆ လုံး ထည့်ပါ။';
+                                    return appText(
+                                      context,
+                                      'Password must be at least 6 characters.',
+                                      'စကားဝှက် အနည်းဆုံး ၆ လုံး ထည့်ပါ။',
+                                    );
                                   }
                                   return null;
                                 },
@@ -438,12 +549,20 @@ class _AuthPageState extends State<AuthPage> {
                                 const SizedBox(height: 14),
                                 _field(
                                   controller: _confirmPassword,
-                                  label: 'စကားဝှက် အတည်ပြုပါ',
+                                  label: appText(
+                                    context,
+                                    'Confirm password',
+                                    'စကားဝှက် အတည်ပြုပါ',
+                                  ),
                                   icon: Icons.lock_reset,
                                   obscureText: _hidePassword,
                                   validator: (value) {
                                     if (value != _password.text) {
-                                      return 'စကားဝှက် မတူညီပါ။ ပြန်စစ်ပါ။';
+                                      return appText(
+                                        context,
+                                        'Passwords do not match.',
+                                        'စကားဝှက် မတူညီပါ။ ပြန်စစ်ပါ။',
+                                      );
                                     }
                                     return null;
                                   },
@@ -454,12 +573,12 @@ class _AuthPageState extends State<AuthPage> {
                                 Container(
                                   padding: const EdgeInsets.all(12),
                                   decoration: BoxDecoration(
-                                    color: Colors.redAccent.withOpacity(0.10),
+                                    color: appRed.withValues(alpha: 0.10),
                                     borderRadius: BorderRadius.circular(12),
                                   ),
                                   child: Text(
                                     _error!,
-                                    style: const TextStyle(color: Color(0xFFFF8A8A)),
+                                    style: const TextStyle(color: appRed),
                                   ),
                                 ),
                               ],
@@ -468,12 +587,12 @@ class _AuthPageState extends State<AuthPage> {
                                 Container(
                                   padding: const EdgeInsets.all(12),
                                   decoration: BoxDecoration(
-                                    color: _mint.withOpacity(0.10),
+                                    color: appGreen.withValues(alpha: 0.10),
                                     borderRadius: BorderRadius.circular(12),
                                   ),
                                   child: Text(
                                     _success!,
-                                    style: const TextStyle(color: _mint),
+                                    style: const TextStyle(color: appGreen),
                                   ),
                                 ),
                               ],
@@ -484,14 +603,16 @@ class _AuthPageState extends State<AuthPage> {
                                   decoration: BoxDecoration(
                                     borderRadius: BorderRadius.circular(16),
                                     gradient: const LinearGradient(
-                                      colors: [_violet, Color(0xFF5B8CFF)],
+                                      colors: [appYellow, appGreen, appRed],
                                     ),
                                   ),
                                   child: ElevatedButton(
                                     onPressed: _busy ? null : _submit,
                                     style: ElevatedButton.styleFrom(
                                       backgroundColor: Colors.transparent,
-                                      disabledBackgroundColor: Colors.transparent,
+                                      foregroundColor: const Color(0xFF0B0D17),
+                                      disabledBackgroundColor:
+                                          Colors.transparent,
                                       shadowColor: Colors.transparent,
                                       shape: RoundedRectangleBorder(
                                         borderRadius: BorderRadius.circular(16),
@@ -507,9 +628,19 @@ class _AuthPageState extends State<AuthPage> {
                                             ),
                                           )
                                         : Text(
-                                            _isSignUp ? 'အကောင့်ဖွင့်မယ်' : 'ဝင်မယ်',
+                                            _isSignUp
+                                                ? appText(
+                                                    context,
+                                                    'Create account',
+                                                    'အကောင့်ဖွင့်မယ်',
+                                                  )
+                                                : appText(
+                                                    context,
+                                                    'Sign in',
+                                                    'ဝင်မယ်',
+                                                  ),
                                             style: const TextStyle(
-                                              color: Colors.white,
+                                              color: Color(0xFF0B0D17),
                                               fontSize: 16,
                                               fontWeight: FontWeight.bold,
                                             ),
@@ -522,8 +653,12 @@ class _AuthPageState extends State<AuthPage> {
                         ),
                       ),
                       const SizedBox(height: 16),
-                      const Text(
-                        'ဆက်လုပ်ခြင်းဖြင့် ဝန်ဆောင်မှုစည်းမျဉ်းများကို လက်ခံသည်ဟု မှတ်ယူပါသည်။',
+                      Text(
+                        appText(
+                          context,
+                          'By continuing, you agree to our Terms of Service.',
+                          'ဆက်လုပ်ခြင်းဖြင့် ဝန်ဆောင်မှုစည်းမျဉ်းများကို လက်ခံသည်ဟု မှတ်ယူပါသည်။',
+                        ),
                         textAlign: TextAlign.center,
                         style: TextStyle(color: Colors.white38, fontSize: 11),
                       ),
@@ -545,10 +680,14 @@ class _AuthPageState extends State<AuthPage> {
         duration: const Duration(milliseconds: 180),
         padding: const EdgeInsets.symmetric(vertical: 12),
         decoration: BoxDecoration(
-          color: selected ? _violet.withOpacity(0.19) : Colors.transparent,
+          color: selected
+              ? appYellow.withValues(alpha: 0.19)
+              : Colors.transparent,
           borderRadius: BorderRadius.circular(13),
           border: Border.all(
-            color: selected ? _violet.withOpacity(0.55) : Colors.white.withOpacity(0.07),
+            color: selected
+                ? appYellow.withValues(alpha: 0.55)
+                : Colors.white.withOpacity(0.07),
           ),
         ),
         child: Text(

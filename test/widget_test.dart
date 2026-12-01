@@ -6,15 +6,28 @@
 // tree, read text, and verify that the values of widget properties are correct.
 
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:orbit_chat/auth_page.dart';
+import 'package:orbit_chat/app_language.dart';
 
 void main() {
   testWidgets('shows signup form and switches to login', (
     WidgetTester tester,
   ) async {
-    await tester.pumpWidget(const MaterialApp(home: AuthPage()));
+    await tester.pumpWidget(
+      const MaterialApp(
+        locale: Locale('my'),
+        supportedLocales: [Locale('en'), Locale('my')],
+        localizationsDelegates: [
+          GlobalMaterialLocalizations.delegate,
+          GlobalWidgetsLocalizations.delegate,
+          GlobalCupertinoLocalizations.delegate,
+        ],
+        home: AuthPage(),
+      ),
+    );
 
     expect(find.text('အကောင့်ဖွင့်ရန်'), findsOneWidget);
     expect(find.byType(TextFormField), findsNWidgets(5));
@@ -23,5 +36,37 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byType(TextFormField), findsNWidgets(2));
+  });
+
+  testWidgets('language toggle switches between Myanmar and English', (
+    WidgetTester tester,
+  ) async {
+    appLocale.value = const Locale('my');
+    await tester.pumpWidget(
+      ValueListenableBuilder<Locale>(
+        valueListenable: appLocale,
+        builder: (context, locale, _) => MaterialApp(
+          locale: locale,
+          supportedLocales: const [Locale('en'), Locale('my')],
+          localizationsDelegates: const [
+            GlobalMaterialLocalizations.delegate,
+            GlobalWidgetsLocalizations.delegate,
+            GlobalCupertinoLocalizations.delegate,
+          ],
+          home: Scaffold(
+            appBar: AppBar(actions: const [LanguageToggleButton()]),
+            body: Builder(
+              builder: (context) => Text(appText(context, 'English', 'မြန်မာ')),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('မြန်မာ'), findsOneWidget);
+    await tester.tap(find.byType(LanguageToggleButton));
+    await tester.pumpAndSettle();
+    expect(find.text('English'), findsOneWidget);
+    appLocale.value = const Locale('my');
   });
 }

@@ -14,9 +14,12 @@ import 'dart:convert';
 import 'package:agora_rtc_engine/agora_rtc_engine.dart';
 import 'package:permission_handler/permission_handler.dart';
 
+import 'ai_chat_page.dart';
+import 'app_theme.dart';
+
 const String sukaChatBackendUrl = String.fromEnvironment(
   'SUKACHAT_BACKEND_URL',
-  defaultValue: 'http://192.168.100.125:3000',
+  defaultValue: 'https://sukachat-backend.onrender.com',
 );
 
 bool _canTransitionCallStatus(Object? currentStatus, String nextStatus) {
@@ -54,29 +57,39 @@ class _ChatScreenState extends State<ChatScreen> {
   final TextEditingController _messageController = TextEditingController();
   final String currentUid = FirebaseAuth.instance.currentUser!.uid;
   bool _isUploading = false;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>?
+  _unreadMessagesSubscription;
+  final Set<String> _seenUpdatesInFlight = <String>{};
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _chatSubscription;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>?
   _otherUserSubscription;
   String? _handledIncomingCallId;
+
+  // Reply အတွက်
+  String? _replyToMessageId;
+  String? _replyToText;
 
   // အသံဖမ်းခြင်းအတွက်
   final AudioRecorder _audioRecorder = AudioRecorder();
   bool _isRecording = false;
   String? _recordPath;
 
-  // Typing အတွက်
+  // Typing နဲ့ Online Status အတွက်
   bool _isOtherUserTyping = false;
+  bool _isOtherUserOnline = false;
+  String _lastSeenText = '';
   Timer? _typingTimer;
 
   // အရောင်သတ်မှတ်ချက်များ
-  final Color colorYellow = const Color(0xFFFFC107);
-  final Color colorGreen = const Color(0xFF34D399);
-  final Color colorRed = const Color(0xFFFF5252);
-  final Color bgColor = const Color(0xFF0B0D17);
-  final Color cardColor = const Color(0xFF1E1E2C);
-  final Color myMessageColor = const Color(
-    0xFF2E4A3B,
-  ); // ကိုယ်ပို့တဲ့စာအတွက် နောက်ခံအရောင်
+  final Color colorYellow = appYellow;
+  final Color colorGreen = appGreen;
+  final Color colorRed = appRed;
+  Color get bgColor => Theme.of(context).scaffoldBackgroundColor;
+  Color get cardColor => Theme.of(context).colorScheme.surface;
+  Color get myMessageColor => Theme.of(context).colorScheme.primaryContainer;
+  Color get textColor => Theme.of(context).colorScheme.onSurface;
+  Color get secondaryTextColor =>
+      Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.65);
 
   // Cloudinary အတွက်
   final String cloudinaryCloudName = 'bz0rtmxx';
@@ -95,12 +108,14 @@ class _ChatScreenState extends State<ChatScreen> {
       }
     });
     _listenForIncomingCalls();
-    _markMessagesAsSeen();
+    _listenForUnreadMessages();
     _listenToTypingStatus();
+    _listenToOnlineStatus();
   }
 
   @override
   void dispose() {
+    _unreadMessagesSubscription?.cancel();
     _chatSubscription?.cancel();
     _otherUserSubscription?.cancel();
     _typingTimer?.cancel();
@@ -111,23 +126,54 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   // ---- စာတွေကို ဖတ်ပြီးကြောင်း Update လုပ်တဲ့ Function ----
-  Future<void> _markMessagesAsSeen() async {
-    FirebaseFirestore.instance
+  void _listenForUnreadMessages() {
+    _unreadMessagesSubscription = FirebaseFirestore.instance
         .collection('chats')
         .doc(widget.chatId)
         .collection('messages')
-        .where('senderId', isNotEqualTo: currentUid)
         .where('seen', isEqualTo: false)
         .snapshots()
-        .listen((snapshot) {
-          if (snapshot.docs.isNotEmpty) {
+        .listen(
+          (snapshot) {
+            final unreadMessages = snapshot.docs.where((doc) {
+              return doc.data()['senderId'] != currentUid &&
+                  !_seenUpdatesInFlight.contains(doc.id);
+            }).toList();
+            if (unreadMessages.isEmpty) return;
+
             final batch = FirebaseFirestore.instance.batch();
-            for (var doc in snapshot.docs) {
-              batch.update(doc.reference, {'seen': true});
+            for (final message in unreadMessages) {
+              _seenUpdatesInFlight.add(message.id);
+              batch.update(message.reference, {'seen': true});
             }
-            batch.commit();
-          }
-        });
+            unawaited(
+              _commitSeenUpdates(
+                batch,
+                unreadMessages.map((message) => message.id).toList(),
+              ),
+            );
+          },
+          onError: (Object error) {
+            if (mounted) {
+              _showNotice('Seen အခြေအနေ ပြင်မရပါ။ $error', colorRed);
+            }
+          },
+        );
+  }
+
+  Future<void> _commitSeenUpdates(
+    WriteBatch batch,
+    List<String> messageIds,
+  ) async {
+    try {
+      await batch.commit();
+    } catch (error) {
+      if (mounted) {
+        _showNotice('Seen အခြေအနေ သိမ်းမရပါ။ $error', colorRed);
+      }
+    } finally {
+      _seenUpdatesInFlight.removeAll(messageIds);
+    }
   }
 
   // ---- တစ်ဖက်လူ စာရိုက်နေလား စောင့်ကြည့်မယ် ----
@@ -140,6 +186,43 @@ class _ChatScreenState extends State<ChatScreen> {
           if (doc.exists) {
             final isTyping = doc.data()?['isTyping'] ?? false;
             if (mounted) setState(() => _isOtherUserTyping = isTyping);
+          }
+        });
+  }
+
+  // ---- တစ်ဖက်လူ အွန်လိုင်းရှိမရှိ စောင့်ကြည့်မယ် ----
+  void _listenToOnlineStatus() {
+    FirebaseFirestore.instance
+        .collection('users')
+        .doc(widget.otherUid)
+        .snapshots()
+        .listen((doc) {
+          if (doc.exists && mounted) {
+            final data = doc.data();
+            final isOnline = data?['isOnline'] ?? false;
+            final lastSeen = data?['lastSeen'];
+
+            setState(() {
+              _isOtherUserOnline = isOnline;
+
+              if (!isOnline && lastSeen != null) {
+                DateTime dt = (lastSeen as Timestamp).toDate();
+                Duration diff = DateTime.now().difference(dt);
+
+                if (diff.inMinutes < 1) {
+                  _lastSeenText = 'ခုလေးတင်ပဲ ထွက်သွားတယ်';
+                } else if (diff.inMinutes < 60) {
+                  _lastSeenText =
+                      'လွန်ခဲ့တဲ့ ${diff.inMinutes} မိနစ်က ထွက်သွားတယ်';
+                } else if (diff.inHours < 24) {
+                  _lastSeenText =
+                      'လွန်ခဲ့တဲ့ ${diff.inHours} နာရီက ထွက်သွားတယ်';
+                } else {
+                  _lastSeenText =
+                      '${dt.day}/${dt.month}/${dt.year} က ထွက်သွားတယ်';
+                }
+              }
+            });
           }
         });
   }
@@ -180,6 +263,8 @@ class _ChatScreenState extends State<ChatScreen> {
     if (mediaType == 'video') lastMsgText = '🎥 ဗီဒီယို';
     if (mediaType == 'audio') lastMsgText = '🎤 အသံဖိုင်';
 
+    final pendingReplyId = _replyToMessageId;
+    final pendingReplyText = _replyToText;
     final messageData = {
       'senderId': currentUid,
       'text': text?.trim() ?? '',
@@ -187,20 +272,56 @@ class _ChatScreenState extends State<ChatScreen> {
       'mediaType': mediaType,
       'seen': false,
       'createdAt': FieldValue.serverTimestamp(),
+      if (pendingReplyId != null) 'replyToId': pendingReplyId,
+      if (pendingReplyText != null) 'replyToText': pendingReplyText,
     };
 
-    await messageRef.set(messageData);
-    await chatRef.update({
+    final clearDraft = text != null && text.trim().isNotEmpty;
+    final draftBeforeSend = _messageController.text;
+    if (clearDraft) {
+      _messageController.clear();
+      _updateTypingStatus(false);
+      setState(() {
+        _replyToMessageId = null;
+        _replyToText = null;
+      });
+    }
+
+    final batch = FirebaseFirestore.instance.batch();
+    batch.set(messageRef, messageData);
+    batch.update(chatRef, {
       'lastMessage': lastMsgText,
       'lastSenderId': currentUid,
       'lastMessageAt': FieldValue.serverTimestamp(),
     });
 
-    _messageController.clear();
-    _updateTypingStatus(false);
+    try {
+      await batch.commit();
+      if (!clearDraft && mounted) {
+        setState(() {
+          _replyToMessageId = null;
+          _replyToText = null;
+        });
+      }
 
-    if (text != null && text.trim().isNotEmpty) {
-      _sendNotificationToOther(widget.otherUid, text.trim());
+      if (text != null && text.trim().isNotEmpty) {
+        _sendNotificationToOther(widget.otherUid, text.trim());
+      }
+    } catch (error) {
+      if (clearDraft &&
+          mounted &&
+          _messageController.text.isEmpty &&
+          draftBeforeSend.isNotEmpty) {
+        _messageController.text = draftBeforeSend;
+        _updateTypingStatus(draftBeforeSend.trim().isNotEmpty);
+        setState(() {
+          _replyToMessageId = pendingReplyId;
+          _replyToText = pendingReplyText;
+        });
+      }
+      if (mounted) {
+        _showNotice('စာပို့မရပါ။ $error', colorRed);
+      }
     }
   }
 
@@ -213,6 +334,21 @@ class _ChatScreenState extends State<ChatScreen> {
         .doc(messageId);
 
     await messageRef.update({'reactions.$currentUid': emoji});
+  }
+
+  // စာဖျက်တဲ့ Function
+  Future<void> _deleteMessage(String messageId) async {
+    try {
+      await FirebaseFirestore.instance
+          .collection('chats')
+          .doc(widget.chatId)
+          .collection('messages')
+          .doc(messageId)
+          .delete();
+      if (mounted) _showNotice('စာကို ဖျက်လိုက်ပါပြီ။', colorGreen);
+    } catch (e) {
+      if (mounted) _showNotice('ဖျက်၍ မရပါ။', colorRed);
+    }
   }
 
   // ---- မီဒီယာ တင်ခြင်း (Cloudinary) ----
@@ -353,7 +489,7 @@ class _ChatScreenState extends State<ChatScreen> {
             'callerUid': currentUid,
             'callerName':
                 FirebaseAuth.instance.currentUser?.displayName ??
-                'SukaChat user',
+                'BoAungDin user',
             'receiverUid': widget.otherUid,
             'isVideo': isVideo,
             'status': 'ringing',
@@ -514,12 +650,13 @@ class _ChatScreenState extends State<ChatScreen> {
 
       final response = await http.post(
         Uri.parse(
-          'http://192.168.100.1:3000/api/send-notification',
-        ), // သင့် IP ကို ထည့်ပါ
+          'https://sukachat-backend.onrender.com/api/send-notification',
+        ),
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode({
           'fcmToken': fcmToken,
-          'title': FirebaseAuth.instance.currentUser?.displayName ?? 'SukaChat',
+          'title':
+              FirebaseAuth.instance.currentUser?.displayName ?? 'BoAungDin',
           'body': message,
           'data': {'chatId': widget.chatId, 'senderId': currentUid},
         }),
@@ -552,7 +689,7 @@ class _ChatScreenState extends State<ChatScreen> {
   ) {
     showModalBottomSheet(
       context: context,
-      backgroundColor: const Color(0xFF1E1E2C),
+      backgroundColor: Theme.of(context).colorScheme.surface,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
@@ -579,12 +716,21 @@ class _ChatScreenState extends State<ChatScreen> {
                   }).toList(),
                 ),
               ),
-              const Divider(color: Colors.white12),
+              Divider(
+                color: Theme.of(
+                  context,
+                ).colorScheme.onSurface.withValues(alpha: 0.12),
+              ),
               ListTile(
-                leading: const Icon(Icons.copy, color: Colors.white70),
-                title: const Text(
+                leading: Icon(
+                  Icons.copy,
+                  color: Theme.of(context).colorScheme.onSurface,
+                ),
+                title: Text(
                   'Copy',
-                  style: TextStyle(color: Colors.white),
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.onSurface,
+                  ),
                 ),
                 onTap: () {
                   Clipboard.setData(ClipboardData(text: messageText));
@@ -593,17 +739,33 @@ class _ChatScreenState extends State<ChatScreen> {
                 },
               ),
               ListTile(
-                leading: const Icon(Icons.reply, color: Colors.white70),
-                title: const Text(
+                leading: Icon(
+                  Icons.reply,
+                  color: Theme.of(context).colorScheme.onSurface,
+                ),
+                title: Text(
                   'Reply',
-                  style: TextStyle(color: Colors.white),
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.onSurface,
+                  ),
                 ),
                 onTap: () {
                   Navigator.pop(context);
-                  _showNotice(
-                    'Reply လုပ်ခြင်းကို မကြာမီ ထည့်ပါမည်။',
-                    colorYellow,
-                  );
+                  setState(() {
+                    _replyToMessageId = messageId;
+                    _replyToText = messageText;
+                  });
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.delete, color: appRed),
+                title: const Text(
+                  'Delete',
+                  style: const TextStyle(color: appRed),
+                ),
+                onTap: () {
+                  Navigator.pop(context);
+                  _deleteMessage(messageId);
                 },
               ),
             ],
@@ -643,8 +805,8 @@ class _ChatScreenState extends State<ChatScreen> {
                 children: [
                   Text(
                     widget.otherUserName,
-                    style: const TextStyle(
-                      color: Colors.white,
+                    style: TextStyle(
+                      color: textColor,
                       fontSize: 18,
                       fontWeight: FontWeight.bold,
                     ),
@@ -653,6 +815,16 @@ class _ChatScreenState extends State<ChatScreen> {
                     Text(
                       'စာရိုက်နေသည်...',
                       style: TextStyle(color: colorGreen, fontSize: 12),
+                    )
+                  else if (_isOtherUserOnline)
+                    Text(
+                      'အွန်လိုင်းရှိသည်',
+                      style: TextStyle(color: colorGreen, fontSize: 12),
+                    )
+                  else
+                    Text(
+                      _lastSeenText,
+                      style: TextStyle(color: secondaryTextColor, fontSize: 12),
                     ),
                 ],
               ),
@@ -661,10 +833,21 @@ class _ChatScreenState extends State<ChatScreen> {
         ),
         actions: [
           IconButton(
+            tooltip: 'Voice Call',
             icon: Icon(Icons.call, color: colorYellow),
             onPressed: _startAudioCall,
           ),
           IconButton(
+            tooltip: 'Suka AI Agent',
+            icon: Icon(Icons.auto_awesome, color: colorYellow),
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const AiChatPage()),
+              );
+            },
+          ),
+          IconButton(
+            tooltip: 'Video Call',
             icon: Icon(Icons.videocam, color: colorGreen),
             onPressed: _startVideoCall,
           ),
@@ -746,6 +929,30 @@ class _ChatScreenState extends State<ChatScreen> {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
+                                  if (data['replyToText'] != null)
+                                    Container(
+                                      padding: const EdgeInsets.all(6),
+                                      margin: const EdgeInsets.only(bottom: 4),
+                                      decoration: BoxDecoration(
+                                        color: Colors.black26,
+                                        borderRadius: BorderRadius.circular(8),
+                                        border: Border(
+                                          left: BorderSide(
+                                            color: colorGreen,
+                                            width: 3,
+                                          ),
+                                        ),
+                                      ),
+                                      child: Text(
+                                        data['replyToText'],
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: secondaryTextColor,
+                                          fontSize: 12,
+                                        ),
+                                      ),
+                                    ),
                                   if (type == 'image' && mediaUrl != null)
                                     GestureDetector(
                                       onTap: () {
@@ -780,8 +987,8 @@ class _ChatScreenState extends State<ChatScreen> {
                                       padding: const EdgeInsets.only(top: 4.0),
                                       child: Text(
                                         data['text'],
-                                        style: const TextStyle(
-                                          color: Colors.white,
+                                        style: TextStyle(
+                                          color: textColor,
                                           fontSize: 14,
                                         ),
                                       ),
@@ -793,8 +1000,8 @@ class _ChatScreenState extends State<ChatScreen> {
                                         data['seen'] == true
                                             ? 'Seen'
                                             : 'Delivered',
-                                        style: const TextStyle(
-                                          color: Colors.white54,
+                                        style: TextStyle(
+                                          color: secondaryTextColor,
                                           fontSize: 10,
                                         ),
                                       ),
@@ -842,6 +1049,40 @@ class _ChatScreenState extends State<ChatScreen> {
               color: colorYellow,
               backgroundColor: cardColor,
             ),
+
+          if (_replyToMessageId != null)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              color: cardColor,
+              child: Row(
+                children: [
+                  Icon(Icons.reply, color: secondaryTextColor, size: 20),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _replyToText ?? '',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: secondaryTextColor),
+                    ),
+                  ),
+                  IconButton(
+                    icon: Icon(
+                      Icons.close,
+                      color: secondaryTextColor,
+                      size: 20,
+                    ),
+                    onPressed: () {
+                      setState(() {
+                        _replyToMessageId = null;
+                        _replyToText = null;
+                      });
+                    },
+                  ),
+                ],
+              ),
+            ),
+
           SafeArea(
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -857,18 +1098,18 @@ class _ChatScreenState extends State<ChatScreen> {
                     },
                     color: cardColor,
                     itemBuilder: (context) => [
-                      const PopupMenuItem(
+                      PopupMenuItem(
                         value: 'image',
                         child: Text(
                           'ဓာတ်ပုံ',
-                          style: TextStyle(color: Colors.white),
+                          style: TextStyle(color: textColor),
                         ),
                       ),
-                      const PopupMenuItem(
+                      PopupMenuItem(
                         value: 'video',
                         child: Text(
                           'ဗီဒီယို (၃ မိနစ်)',
-                          style: TextStyle(color: Colors.white),
+                          style: TextStyle(color: textColor),
                         ),
                       ),
                     ],
@@ -876,13 +1117,15 @@ class _ChatScreenState extends State<ChatScreen> {
                   Expanded(
                     child: TextField(
                       controller: _messageController,
-                      style: const TextStyle(color: Colors.white, fontSize: 15),
+                      style: TextStyle(color: textColor, fontSize: 15),
                       minLines: 1,
                       maxLines: 5,
                       onChanged: _onTextChanged,
                       decoration: InputDecoration(
                         hintText: 'မက်ဆေ့ချ် ရေးပါ...',
-                        hintStyle: const TextStyle(color: Colors.white38),
+                        hintStyle: TextStyle(
+                          color: secondaryTextColor.withValues(alpha: 0.75),
+                        ),
                         filled: true,
                         fillColor: bgColor,
                         border: OutlineInputBorder(
@@ -931,7 +1174,7 @@ class _ChatScreenState extends State<ChatScreen> {
 }
 
 // ==========================================
-// Agora Call UI 
+// Agora Call UI
 // ==========================================
 class AgoraCallScreen extends StatefulWidget {
   final String chatId;
@@ -962,7 +1205,6 @@ class _AgoraCallScreenState extends State<AgoraCallScreen> {
   bool _isCameraOff = false;
   bool _isEnding = false;
   bool _setupFailed = false;
-  int? _localUid;
   String? _errorMessage;
 
   @override
@@ -1011,8 +1253,7 @@ class _AgoraCallScreenState extends State<AgoraCallScreen> {
 
       final idToken = await user.getIdToken();
       final baseUrl = sukaChatBackendUrl.replaceFirst(RegExp(r'/$'), '');
-      
-      // ၁။ Token ကို Backend ဆီက တောင်းခြင်း
+
       final response = await http
           .post(
             Uri.parse('$baseUrl/api/agora-token'),
@@ -1026,7 +1267,7 @@ class _AgoraCallScreenState extends State<AgoraCallScreen> {
             }),
           )
           .timeout(const Duration(seconds: 15));
-          
+
       final responseData = jsonDecode(response.body);
       if (response.statusCode != 200) {
         final message = responseData is Map<String, dynamic>
@@ -1034,7 +1275,7 @@ class _AgoraCallScreenState extends State<AgoraCallScreen> {
             : null;
         throw StateError(message ?? 'Agora token ရယူ၍ မရပါ။');
       }
-      
+
       if (responseData is! Map<String, dynamic> ||
           responseData['appId'] is! String ||
           (responseData['appId'] as String).isEmpty ||
@@ -1045,15 +1286,13 @@ class _AgoraCallScreenState extends State<AgoraCallScreen> {
         throw const FormatException('Agora token response မမှန်ကန်ပါ။');
       }
 
-      // ၂။ Data များကို ယူခြင်း
       final agoraToken = responseData['token'] as String;
       final localUid = (responseData['uid'] as num).toInt();
       final appId = responseData['appId'] as String;
-      
+
       final engine = createAgoraRtcEngine();
       _engine = engine;
-      
-      // ၃။ Engine Initialize လုပ်ခြင်း
+
       await engine.initialize(
         RtcEngineContext(
           appId: appId,
@@ -1077,13 +1316,12 @@ class _AgoraCallScreenState extends State<AgoraCallScreen> {
       );
 
       await engine.enableAudio();
-      _localUid = localUid;
+
       if (widget.isVideo) {
         await engine.enableVideo();
         await engine.startPreview();
       }
-      
-      // ၄။ Channel ထဲသို့ ဝင်ရောက်ခြင်း (Token ကို ဒီနေရာမှာ ထည့်ပါတယ်)
+
       await engine.joinChannel(
         token: agoraToken,
         channelId: widget.channelName,
@@ -1262,7 +1500,7 @@ class _AgoraCallScreenState extends State<AgoraCallScreen> {
                       child: AgoraVideoView(
                         controller: VideoViewController(
                           rtcEngine: engine,
-                          canvas: VideoCanvas(uid: _localUid),
+                          canvas: const VideoCanvas(uid: 0),
                         ),
                       ),
                     ),
@@ -1277,7 +1515,7 @@ class _AgoraCallScreenState extends State<AgoraCallScreen> {
                   children: [
                     FloatingActionButton(
                       heroTag: 'mute',
-                      backgroundColor: _isMuted ? Colors.red : Colors.white24,
+                      backgroundColor: _isMuted ? appRed : Colors.white24,
                       onPressed: _toggleMute,
                       child: Icon(
                         _isMuted ? Icons.mic_off : Icons.mic,
@@ -1286,16 +1524,14 @@ class _AgoraCallScreenState extends State<AgoraCallScreen> {
                     ),
                     FloatingActionButton(
                       heroTag: 'end',
-                      backgroundColor: Colors.red,
+                      backgroundColor: appRed,
                       onPressed: _endCall,
                       child: const Icon(Icons.call_end, color: Colors.white),
                     ),
                     if (widget.isVideo) ...[
                       FloatingActionButton(
                         heroTag: 'camera',
-                        backgroundColor: _isCameraOff
-                            ? Colors.red
-                            : Colors.white24,
+                        backgroundColor: _isCameraOff ? appRed : Colors.white24,
                         onPressed: _toggleCamera,
                         child: Icon(
                           _isCameraOff ? Icons.videocam_off : Icons.videocam,
