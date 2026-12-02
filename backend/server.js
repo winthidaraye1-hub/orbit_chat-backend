@@ -267,9 +267,9 @@ app.put(
               Authorization: `Bearer ${supabaseSecretKey}`,
               apikey: supabaseSecretKey,
               "Content-Type": contentType,
-              "Content-Length": String(size),
+              
               "Cache-Control": "public, max-age=31536000, immutable",
-              "x-upsert": "false",
+              "x-upsert": " true",
             },
             body: req.body,
           },
