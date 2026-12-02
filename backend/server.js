@@ -203,6 +203,48 @@ app.post("/api/storage/presign", requireFirebaseUser, async (req, res) => {
   }
 });
 
+app.put("/api/storage/upload", requireFirebaseUser, async (req, res) => {
+  const category = typeof req.query.category === "string"
+    ? req.query.category
+    : "";
+  const contentType = typeof req.query.contentType === "string"
+    ? req.query.contentType
+    : "";
+  const size = Number(req.query.size);
+  const filePolicy = uploadPolicies.get(category)?.get(contentType);
+
+  if (
+    !filePolicy ||
+    !Number.isSafeInteger(size) ||
+    size <= 0 ||
+    size > filePolicy.maxBytes
+  ) {
+    return res.status(400).json({ error: "ဖိုင်အမျိုးအစား သို့မဟုတ် အရွယ်အစား မမှန်ကန်ပါ။" });
+  }
+
+  if (Number(req.headers["content-length"]) !== size) {
+    return res.status(400).json({ error: "ဖိုင်အရွယ်အစား မပြည့်စုံပါ။" });
+  }
+
+  try {
+    const objectKey =
+      `users/${req.firebaseUser.uid}/${category}/${randomUUID()}.${filePolicy.extension}`;
+    await r2.send(new PutObjectCommand({
+      Bucket: r2BucketName,
+      Key: objectKey,
+      Body: req,
+      ContentType: contentType,
+      ContentLength: size,
+      CacheControl: "public, max-age=31536000, immutable",
+    }));
+    const encodedKey = objectKey.split("/").map(encodeURIComponent).join("/");
+    return res.json({ publicUrl: `${r2PublicBaseUrl}/${encodedKey}` });
+  } catch (error) {
+    console.error("R2 server upload failed:", error);
+    return res.status(502).json({ error: "R2 သို့ ဖိုင်တင်မရပါ။" });
+  }
+});
+
 // Existing Suka AI endpoint.
 app.post("/api/ai-chat", async (req, res) => {
   try {
@@ -268,14 +310,14 @@ app.post("/api/ai-chat", async (req, res) => {
   }
 });
 
-app.use((error, _req, res, _next) => {
-  console.error("Request error:", error);
-  return res.status(500).json({ error: "Backend server အမှားဖြစ်နေပါသည်။" });
-});
 app.get("/api/health", (_req, res) => {
   res.json({ ok: true });
 });
 
+app.use((error, _req, res, _next) => {
+  console.error("Request error:", error);
+  return res.status(500).json({ error: "Backend server အမှားဖြစ်နေပါသည်။" });
+});
 
 app.listen(port, "0.0.0.0", () => {
   console.log(`SukaChat backend running at http://localhost:${port}`);

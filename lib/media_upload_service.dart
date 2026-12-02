@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:http/http.dart' as http;
@@ -8,96 +10,104 @@ import 'backend_config.dart';
 
 class MediaUploadService {
   static const _cacheControl = 'public, max-age=31536000, immutable';
-  static const _contentTypes = {
-    'jpg': 'image/jpeg',
-    'jpeg': 'image/jpeg',
-    'png': 'image/png',
-    'webp': 'image/webp',
-    'mp4': 'video/mp4',
-    'mov': 'video/quicktime',
-    'webm': 'video/webm',
-    'm4a': 'audio/mp4',
-    'aac': 'audio/aac',
-    'mp3': 'audio/mpeg',
-    'wav': 'audio/wav',
-    'ogg': 'audio/ogg',
-    'opus': 'audio/ogg',
-  };
 
   static Future<String> upload(XFile file, {required String category}) async {
     final user = FirebaseAuth.instance.currentUser;
-    if (user == null) throw StateError('အကောင့်ဝင်ပြီးမှ ဖိုင်တင်နိုင်ပါသည်။');
-
-    final size = await file.length();
-    final extension = file.name.split('.').last.toLowerCase();
-    final contentType =
-        _contentTypes[extension] ?? file.mimeType?.toLowerCase();
-    if (contentType == null || !_contentTypes.values.contains(contentType)) {
-      throw const FormatException('ဤဖိုင်အမျိုးအစားကို တင်၍မရပါ။');
-    }
+    if (user == null) throw Exception('အကောင့်ဝင်ပါ။');
 
     final idToken = await user.getIdToken();
     if (idToken == null || idToken.isEmpty) {
-      throw StateError('အကောင့်အတည်ပြုမရပါ။ ပြန်ဝင်ပြီး ထပ်ကြိုးစားပါ။');
+      throw StateError('အကောင့်အတည်ပြုမရပါ။');
     }
 
+    final fileSize = await file.length();
+    final extension = file.name.split('.').last.toLowerCase();
+    const inferredTypes = {
+      'jpg': 'image/jpeg',
+      'jpeg': 'image/jpeg',
+      'png': 'image/png',
+      'webp': 'image/webp',
+      'mp4': 'video/mp4',
+      'mov': 'video/quicktime',
+      'webm': 'video/webm',
+      'm4a': 'audio/mp4',
+      'aac': 'audio/aac',
+      'mp3': 'audio/mpeg',
+      'wav': 'audio/wav',
+      'ogg': 'audio/ogg',
+    };
+    final contentType =
+        inferredTypes[extension] ?? file.mimeType?.toLowerCase();
+    if (contentType == null) {
+      throw const FormatException(
+        'ဖိုင်အမျိုးအစားကို မသိရှိပါ။ JPEG, PNG သို့မဟုတ် MP4 ဖြင့် ပြန်စမ်းပါ။',
+      );
+    }
+
+    final uri = Uri.parse('$backendBaseUrl/api/storage/upload').replace(
+      queryParameters: {
+        'category': category,
+        'contentType': contentType,
+        'size': fileSize.toString(),
+      },
+    );
     final client = http.Client();
     try {
-      final presignResponse = await client.post(
-        Uri.parse('$backendBaseUrl/api/storage/presign'),
-        headers: {
-          'Authorization': 'Bearer $idToken',
-          'Content-Type': 'application/json',
-        },
-        body: jsonEncode({
-          'category': category,
-          'contentType': contentType,
-          'size': size,
-        }),
-      );
-      final presignData = _decodeResponse(presignResponse.body);
-      if (presignResponse.statusCode != 200) {
-        throw Exception(
-          presignData['error']?.toString() ?? 'Upload URL တောင်းမရပါ။',
-        );
-      }
-
-      final uploadUrl = presignData['uploadUrl'];
-      final publicUrl = presignData['publicUrl'];
-      if (uploadUrl is! String ||
-          uploadUrl.isEmpty ||
-          publicUrl is! String ||
-          publicUrl.isEmpty) {
-        throw const FormatException('Upload URL response မမှန်ကန်ပါ။');
-      }
-
-      final request = http.StreamedRequest('PUT', Uri.parse(uploadUrl))
-        ..contentLength = size
+      final request = http.StreamedRequest('PUT', uri)
+        ..contentLength = fileSize
         ..headers.addAll({
+          'Authorization': 'Bearer $idToken',
+          'Accept': 'application/json',
           'Content-Type': contentType,
           'Cache-Control': _cacheControl,
         });
-      final uploadResponseFuture = client.send(request);
-      try {
-        await request.sink.addStream(file.openRead());
-      } finally {
-        await request.sink.close();
+
+      final uploadFuture = client.send(request);
+      final streamFuture = request.sink
+          .addStream(file.openRead())
+          .whenComplete(request.sink.close);
+      await streamFuture.timeout(const Duration(minutes: 4));
+      final streamedResponse = await uploadFuture.timeout(
+        const Duration(minutes: 4),
+      );
+      final responseBody = await streamedResponse.stream.bytesToString();
+      final contentTypeHeader =
+          streamedResponse.headers['content-type']?.toLowerCase() ?? '';
+      if (contentTypeHeader.contains('text/html') ||
+          responseBody.trimLeft().startsWith('<')) {
+        throw StateError(
+          streamedResponse.statusCode == 404
+              ? 'Backend ကို upload route အသစ်ဖြင့် redeploy လုပ်ပါ။'
+              : 'Backend မှ HTML response ပြန်လာနေပါသည်။',
+        );
       }
-      final uploadResponse = await uploadResponseFuture;
-      if (uploadResponse.statusCode < 200 || uploadResponse.statusCode >= 300) {
-        throw Exception('R2 သို့ ဖိုင်တင်မရပါ (${uploadResponse.statusCode})။');
+
+      final data = jsonDecode(responseBody);
+      if (data is! Map<String, dynamic>) {
+        throw const FormatException('Backend response မမှန်ကန်ပါ။');
+      }
+      if (streamedResponse.statusCode < 200 ||
+          streamedResponse.statusCode >= 300) {
+        throw Exception(data['error']?.toString() ?? 'ဖိုင်တင်မရပါ။');
+      }
+
+      final publicUrl = data['publicUrl'];
+      if (publicUrl is! String || publicUrl.isEmpty) {
+        throw const FormatException('Public URL မရှိပါ။');
       }
       return publicUrl;
+    } on HandshakeException {
+      throw Exception(
+        'Secure connection မရပါ။ Internet/VPN ကို စစ်ပြီး ထပ်ကြိုးစားပါ။',
+      );
+    } on SocketException {
+      throw Exception(
+        'Server ချိတ်ဆက်မရပါ။ Internet ကို စစ်ပြီး ထပ်ကြိုးစားပါ။',
+      );
+    } on TimeoutException {
+      throw Exception('ဖိုင်တင်ချိန် ကျော်လွန်သွားပါသည်။');
     } finally {
       client.close();
     }
-  }
-
-  static Map<String, dynamic> _decodeResponse(String body) {
-    final decoded = jsonDecode(body);
-    if (decoded is! Map<String, dynamic>) {
-      throw const FormatException('Backend response မမှန်ကန်ပါ။');
-    }
-    return decoded;
   }
 }
