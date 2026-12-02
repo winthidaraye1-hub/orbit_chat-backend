@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -16,11 +15,8 @@ import 'package:permission_handler/permission_handler.dart';
 
 import 'ai_chat_page.dart';
 import 'app_theme.dart';
-
-const String sukaChatBackendUrl = String.fromEnvironment(
-  'SUKACHAT_BACKEND_URL',
-  defaultValue: 'https://sukachat-backend.onrender.com',
-);
+import 'backend_config.dart';
+import 'media_upload_service.dart';
 
 bool _canTransitionCallStatus(Object? currentStatus, String nextStatus) {
   if (nextStatus == 'connecting' || nextStatus == 'rejected') {
@@ -90,10 +86,6 @@ class _ChatScreenState extends State<ChatScreen> {
   Color get textColor => Theme.of(context).colorScheme.onSurface;
   Color get secondaryTextColor =>
       Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.65);
-
-  // Cloudinary အတွက်
-  final String cloudinaryCloudName = 'bz0rtmxx';
-  final String cloudinaryUploadPreset = 'sukachat_images';
 
   bool _hasText = false;
 
@@ -351,28 +343,15 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  // ---- မီဒီယာ တင်ခြင်း (Cloudinary) ----
-  Future<void> _uploadMediaToCloudinary(String filePath, String type) async {
+  // ---- မီဒီယာ တင်ခြင်း (R2) ----
+  Future<void> _uploadMedia(String filePath, String type) async {
     try {
       setState(() => _isUploading = true);
-      File file = File(filePath);
-
-      final uri = Uri.parse(
-        'https://api.cloudinary.com/v1_1/$cloudinaryCloudName/auto/upload',
+      final url = await MediaUploadService.upload(
+        XFile(filePath),
+        category: 'chat',
       );
-      final request = http.MultipartRequest('POST', uri)
-        ..fields['upload_preset'] = cloudinaryUploadPreset
-        ..files.add(await http.MultipartFile.fromPath('file', file.path));
-
-      final response = await request.send();
-      final jsonMap = jsonDecode(await response.stream.bytesToString());
-
-      if (response.statusCode == 200) {
-        String url = jsonMap['secure_url'];
-        await _sendMessage(mediaUrl: url, mediaType: type);
-      } else {
-        throw Exception('Upload failed: ${response.statusCode}');
-      }
+      await _sendMessage(mediaUrl: url, mediaType: type);
     } catch (e) {
       _showNotice('ဖိုင်တင်၍ မရပါ။ ထပ်ကြိုးစားပါ။', colorRed);
     } finally {
@@ -398,7 +377,7 @@ class _ChatScreenState extends State<ChatScreen> {
     }
 
     if (pickedFile != null) {
-      await _uploadMediaToCloudinary(pickedFile.path, type);
+      await _uploadMedia(pickedFile.path, type);
     }
   }
 
@@ -423,7 +402,7 @@ class _ChatScreenState extends State<ChatScreen> {
       final path = await _audioRecorder.stop();
       setState(() => _isRecording = false);
       if (path != null) {
-        await _uploadMediaToCloudinary(path, 'audio');
+        await _uploadMedia(path, 'audio');
       }
     } catch (e) {
       _showNotice('အသံသိမ်း၍ မရပါ။', colorRed);
@@ -1244,7 +1223,7 @@ class _AgoraCallScreenState extends State<AgoraCallScreen> {
       if (user == null) {
         throw StateError('အကောင့်ဝင်ပြီးမှ call လုပ်နိုင်ပါသည်။');
       }
-      if (sukaChatBackendUrl.isEmpty) {
+      if (backendBaseUrl.isEmpty) {
         throw StateError(
           'ဖုန်းခေါ်ဆိုမှု backend URL မသတ်မှတ်ရသေးပါ။ '
           'SUKACHAT_BACKEND_URL ကို သတ်မှတ်ပြီး app ကို ပြန်ဖွင့်ပါ။',
@@ -1252,7 +1231,7 @@ class _AgoraCallScreenState extends State<AgoraCallScreen> {
       }
 
       final idToken = await user.getIdToken();
-      final baseUrl = sukaChatBackendUrl.replaceFirst(RegExp(r'/$'), '');
+      final baseUrl = backendBaseUrl.replaceFirst(RegExp(r'/$'), '');
 
       final response = await http
           .post(

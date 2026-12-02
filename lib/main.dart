@@ -20,12 +20,6 @@ import 'profile_page.dart';
 import 'app_theme.dart';
 import 'app_language.dart';
 
-// ---------------------------------------------------------------------------
-// Cloudinary ပြင်ဆင်မှုများ
-// ---------------------------------------------------------------------------
-const String cloudinaryCloudName = 'bz0rtmxx';
-const String cloudinaryUploadPreset = 'sukachat_images';
-
 // Background မှာ Notification ဝင်လာရင် လုပ်ဆောင်ရန် Function
 @pragma('vm:entry-point')
 Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {

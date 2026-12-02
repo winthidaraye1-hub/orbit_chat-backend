@@ -1,13 +1,13 @@
-import 'dart:convert';
 import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:http/http.dart' as http;
 
 import 'app_language.dart';
 import 'app_theme.dart';
+import 'media_upload_service.dart';
 
 class AdminPostPage extends StatefulWidget {
   const AdminPostPage({super.key});
@@ -22,10 +22,6 @@ class _AdminPostPageState extends State<AdminPostPage> {
 
   List<XFile> _pickedImages = [];
   XFile? _pickedVideo;
-
-  // Cloudinary အတွက်
-  final String cloudinaryCloudName = 'bz0rtmxx';
-  final String cloudinaryUploadPreset = 'sukachat_images';
 
   // ပုံ ရွေးချယ်ခြင်း
   Future<void> _pickImages() async {
@@ -63,32 +59,6 @@ class _AdminPostPageState extends State<AdminPostPage> {
     }
   }
 
-  // မီဒီယာ တင်ခြင်း (Cloudinary)
-  Future<String> _uploadMedia(XFile file) async {
-    final uri = Uri.parse(
-      'https://api.cloudinary.com/v1_1/$cloudinaryCloudName/auto/upload',
-    );
-    final request = http.MultipartRequest('POST', uri)
-      ..fields['upload_preset'] = cloudinaryUploadPreset
-      ..files.add(await http.MultipartFile.fromPath('file', file.path));
-
-    final response = await request.send();
-    final responseBody = await response.stream.bytesToString();
-    if (response.statusCode != 200) {
-      throw Exception('Upload failed: ${response.statusCode} $responseBody');
-    }
-
-    final jsonMap = jsonDecode(responseBody);
-    if (jsonMap is! Map<String, dynamic>) {
-      throw const FormatException('Upload response is invalid.');
-    }
-    final secureUrl = jsonMap['secure_url'];
-    if (secureUrl is! String || secureUrl.isEmpty) {
-      throw const FormatException('Upload response has no image URL.');
-    }
-    return secureUrl;
-  }
-
   Future<void> _postAnnouncement() async {
     final text = _textController.text.trim();
     if (text.isEmpty && _pickedImages.isEmpty && _pickedVideo == null) {
@@ -115,10 +85,15 @@ class _AdminPostPageState extends State<AdminPostPage> {
       // ၁။ မီဒီယာ ရှိရင် အရင်တင်မယ်
       if (_pickedImages.isNotEmpty) {
         for (final image in _pickedImages) {
-          imageUrls.add(await _uploadMedia(image));
+          imageUrls.add(
+            await MediaUploadService.upload(image, category: 'post'),
+          );
         }
       } else if (_pickedVideo != null) {
-        videoUrl = await _uploadMedia(_pickedVideo!);
+        videoUrl = await MediaUploadService.upload(
+          _pickedVideo!,
+          category: 'post',
+        );
       }
 
       // ၂။ Firestore မှာ Post တင်မယ်

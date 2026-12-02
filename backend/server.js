@@ -1,13 +1,13 @@
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
-import multer from "multer";
-import { createClient } from "@supabase/supabase-js";
+import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { initializeApp, cert } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 import { getFirestore } from "firebase-admin/firestore";
 import { readFileSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import agoraToken from "agora-token";
 
@@ -15,46 +15,75 @@ dotenv.config();
 
 const app = express();
 const port = Number(process.env.PORT || 3000);
-const avatarBucket = "avatars";
 
 app.use(cors());
 app.use(express.json({ limit: "1mb" }));
 
-// A Firebase service-account key is kept on the backend only.
-const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+const serviceAccountJson =
+  process.env.FIREBASE_SERVICE_ACCOUNT ||
+  (process.env.FIREBASE_SERVICE_ACCOUNT_PATH
+    ? readFileSync(resolve(process.env.FIREBASE_SERVICE_ACCOUNT_PATH), "utf8")
+    : null);
+if (!serviceAccountJson) {
+  throw new Error(
+    "FIREBASE_SERVICE_ACCOUNT သို့မဟုတ် FIREBASE_SERVICE_ACCOUNT_PATH ကို backend/.env ထဲထည့်ပါ။",
+  );
+}
+const serviceAccount = JSON.parse(serviceAccountJson);
 initializeApp({ credential: cert(serviceAccount) });
 const firebaseAuth = getAuth();
 const firebaseDb = getFirestore();
 const { RtcRole, RtcTokenBuilder } = agoraToken;
 
-// A Supabase secret key bypasses Storage RLS. This server validates the
-// Firebase ID token first, then limits the upload path to that Firebase UID.
-const supabaseUrl = process.env.SUPABASE_URL;
-const supabaseSecretKey =
-  process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
-if (!supabaseUrl || !supabaseSecretKey) {
-  throw new Error("SUPABASE_URL နှင့် SUPABASE_SECRET_KEY ကို backend/.env ထဲထည့်ပါ။");
+const r2AccountId = process.env.R2_ACCOUNT_ID;
+const r2AccessKeyId = process.env.R2_ACCESS_KEY_ID;
+const r2SecretAccessKey = process.env.R2_SECRET_ACCESS_KEY;
+const r2BucketName = process.env.R2_BUCKET_NAME;
+const r2PublicBaseUrl = (process.env.R2_PUBLIC_BASE_URL || "").replace(/\/+$/, "");
+if (
+  !r2AccountId ||
+  !r2AccessKeyId ||
+  !r2SecretAccessKey ||
+  !r2BucketName ||
+  !r2PublicBaseUrl
+) {
+  throw new Error("R2 သတ်မှတ်ချက်များကို backend/.env ထဲတွင် စစ်ဆေးပါ။");
 }
-const supabase = createClient(supabaseUrl, supabaseSecretKey, {
-  auth: { autoRefreshToken: false, persistSession: false },
-});
-
-const allowedImageTypes = new Map([
-  ["image/jpeg", "jpg"],
-  ["image/png", "png"],
-  ["image/webp", "webp"],
-]);
-const imageUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 },
-  fileFilter: (_req, file, callback) => {
-    if (allowedImageTypes.has(file.mimetype)) {
-      callback(null, true);
-      return;
-    }
-    callback(new Error("JPEG, PNG သို့မဟုတ် WebP ပုံဖိုင်ကိုသာ ရွေးပါ။"));
+const r2 = new S3Client({
+  region: "auto",
+  endpoint: `https://${r2AccountId}.r2.cloudflarestorage.com`,
+  credentials: {
+    accessKeyId: r2AccessKeyId,
+    secretAccessKey: r2SecretAccessKey,
   },
 });
+
+const imageTypes = new Map([
+  ["image/jpeg", { extension: "jpg", maxBytes: 8 * 1024 * 1024 }],
+  ["image/png", { extension: "png", maxBytes: 8 * 1024 * 1024 }],
+  ["image/webp", { extension: "webp", maxBytes: 8 * 1024 * 1024 }],
+]);
+const uploadPolicies = new Map([
+  ["chat", new Map([
+    ...imageTypes,
+    ["video/mp4", { extension: "mp4", maxBytes: 100 * 1024 * 1024 }],
+    ["video/quicktime", { extension: "mov", maxBytes: 100 * 1024 * 1024 }],
+    ["video/webm", { extension: "webm", maxBytes: 100 * 1024 * 1024 }],
+    ["audio/mp4", { extension: "m4a", maxBytes: 25 * 1024 * 1024 }],
+    ["audio/aac", { extension: "aac", maxBytes: 25 * 1024 * 1024 }],
+    ["audio/mpeg", { extension: "mp3", maxBytes: 25 * 1024 * 1024 }],
+    ["audio/wav", { extension: "wav", maxBytes: 25 * 1024 * 1024 }],
+    ["audio/ogg", { extension: "ogg", maxBytes: 25 * 1024 * 1024 }],
+  ])],
+  ["post", new Map([
+    ...imageTypes,
+    ["video/mp4", { extension: "mp4", maxBytes: 250 * 1024 * 1024 }],
+    ["video/quicktime", { extension: "mov", maxBytes: 250 * 1024 * 1024 }],
+    ["video/webm", { extension: "webm", maxBytes: 250 * 1024 * 1024 }],
+  ])],
+  ["avatar", imageTypes],
+  ["banner", imageTypes],
+]);
 
 async function requireFirebaseUser(req, res, next) {
   const authorization = req.headers.authorization || "";
@@ -138,40 +167,40 @@ const modeInstructions = {
   translate: "ဘာသာပြန်ရာတွင် မူရင်းအဓိပ္ပာယ်ကို ထိန်းသိမ်းပါ။",
 };
 
-// The signed-in Firebase user's avatar is uploaded under that user's UID.
-app.post(
-  "/api/upload-avatar",
-  requireFirebaseUser,
-  imageUpload.single("image"),
-  async (req, res) => {
-    if (!req.file) {
-      return res.status(400).json({ error: "တင်မည့်ဓာတ်ပုံကို ရွေးချယ်ပါ။" });
-    }
+app.post("/api/storage/presign", requireFirebaseUser, async (req, res) => {
+  const { category, contentType, size } = req.body;
+  const filePolicy = uploadPolicies.get(category)?.get(contentType);
+  if (
+    !filePolicy ||
+    !Number.isSafeInteger(size) ||
+    size <= 0 ||
+    size > filePolicy.maxBytes
+  ) {
+    return res.status(400).json({ error: "ဖိုင်အမျိုးအစား သို့မဟုတ် အရွယ်အစား မမှန်ကန်ပါ။" });
+  }
 
-    try {
-      const uid = req.firebaseUser.uid;
-      const extension = allowedImageTypes.get(req.file.mimetype);
-      const storagePath = `${uid}/avatar-${Date.now()}.${extension}`;
-      const { error: uploadError } = await supabase.storage
-        .from(avatarBucket)
-        .upload(storagePath, req.file.buffer, {
-          contentType: req.file.mimetype,
-          cacheControl: "3600",
-          upsert: false,
-        });
+  try {
+    const objectKey =
+      `users/${req.firebaseUser.uid}/${category}/${randomUUID()}.${filePolicy.extension}`;
+    const command = new PutObjectCommand({
+      Bucket: r2BucketName,
+      Key: objectKey,
+      ContentType: contentType,
+      ContentLength: size,
+      CacheControl: "public, max-age=31536000, immutable",
+    });
+    const uploadUrl = await getSignedUrl(r2, command, { expiresIn: 300 });
+    const encodedKey = objectKey.split("/").map(encodeURIComponent).join("/");
 
-      if (uploadError) throw uploadError;
-
-      const { data } = supabase.storage
-        .from(avatarBucket)
-        .getPublicUrl(storagePath);
-      return res.json({ photoUrl: data.publicUrl });
-    } catch (error) {
-      console.error("Supabase avatar upload failed:", error);
-      return res.status(502).json({ error: "Supabase Storage သို့ ပုံတင်မရပါ။" });
-    }
-  },
-);
+    return res.json({
+      uploadUrl,
+      publicUrl: `${r2PublicBaseUrl}/${encodedKey}`,
+    });
+  } catch (error) {
+    console.error("R2 upload URL generation failed:", error);
+    return res.status(502).json({ error: "R2 upload URL ထုတ်မရပါ။" });
+  }
+});
 
 // Existing Suka AI endpoint.
 app.post("/api/ai-chat", async (req, res) => {
@@ -239,12 +268,6 @@ app.post("/api/ai-chat", async (req, res) => {
 });
 
 app.use((error, _req, res, _next) => {
-  if (error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE") {
-    return res.status(413).json({ error: "ဓာတ်ပုံအရွယ်အစား ၅ MB ထက် မကျော်ရပါ။" });
-  }
-  if (error.message === "JPEG, PNG သို့မဟုတ် WebP ပုံဖိုင်ကိုသာ ရွေးပါ။") {
-    return res.status(400).json({ error: error.message });
-  }
   console.error("Request error:", error);
   return res.status(500).json({ error: "Backend server အမှားဖြစ်နေပါသည်။" });
 });

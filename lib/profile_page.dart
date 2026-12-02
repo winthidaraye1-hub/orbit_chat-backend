@@ -1,13 +1,11 @@
-import 'dart:convert';
-
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 
 import 'app_theme.dart';
 import 'app_language.dart';
+import 'media_upload_service.dart';
 
 typedef ProfilePostBuilder =
     Widget Function(
@@ -32,9 +30,6 @@ class ProfilePage extends StatefulWidget {
 }
 
 class _ProfilePageState extends State<ProfilePage> {
-  static const _cloudinaryCloudName = 'bz0rtmxx';
-  static const _cloudinaryUploadPreset = 'sukachat_images';
-
   bool _uploadingImage = false;
   Future<String?>? _privateUsername;
 
@@ -74,40 +69,10 @@ class _ProfilePageState extends State<ProfilePage> {
       );
       if (picked == null) return;
 
-      final bytes = await picked.readAsBytes();
-      if (bytes.length > 8 * 1024 * 1024) {
-        throw const FormatException('ပုံဖိုင်အရွယ်အစား ၈ MB ထက်မကြီးရပါ။');
-      }
-
-      final mimeType = picked.mimeType ?? 'image/jpeg';
-      if (!mimeType.startsWith('image/')) {
-        throw const FormatException('ဓာတ်ပုံဖိုင်ကိုသာ ရွေးချယ်ပါ။');
-      }
-
-      final uploadUri = Uri.parse(
-        'https://api.cloudinary.com/v1_1/$_cloudinaryCloudName/upload',
+      final imageUrl = await MediaUploadService.upload(
+        picked,
+        category: banner ? 'banner' : 'avatar',
       );
-      final request = http.MultipartRequest('POST', uploadUri)
-        ..fields['upload_preset'] = _cloudinaryUploadPreset
-        ..files.add(
-          http.MultipartFile.fromBytes(
-            'file',
-            bytes,
-            filename:
-                '${banner ? 'banner' : 'avatar'}_${user.uid}_${DateTime.now().millisecondsSinceEpoch}',
-          ),
-        );
-      final response = await request.send();
-      final responseBody = await response.stream.bytesToString();
-      if (response.statusCode != 200) {
-        throw Exception('ပုံတင်မှု မအောင်မြင်ပါ (${response.statusCode})');
-      }
-
-      final result = jsonDecode(responseBody) as Map<String, dynamic>;
-      final imageUrl = result['secure_url'] as String?;
-      if (imageUrl == null || imageUrl.isEmpty) {
-        throw Exception('ပုံလင့်ခ် မရရှိပါ။');
-      }
 
       final field = banner ? 'bannerUrl' : 'photoUrl';
       final firestore = FirebaseFirestore.instance;
