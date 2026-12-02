@@ -40,6 +40,8 @@ const r2AccessKeyId = process.env.R2_ACCESS_KEY_ID;
 const r2SecretAccessKey = process.env.R2_SECRET_ACCESS_KEY;
 const r2BucketName = process.env.R2_BUCKET_NAME;
 const r2PublicBaseUrl = (process.env.R2_PUBLIC_BASE_URL || "").replace(/\/+$/, "");
+const supabaseUrl = (process.env.SUPABASE_URL || "").replace(/\/+$/, "");
+const supabaseSecretKey = process.env.SUPABASE_SECRET_KEY;
 if (
   !r2AccountId ||
   !r2AccessKeyId ||
@@ -270,16 +272,46 @@ app.put(
     try {
       const objectKey =
         `users/${req.firebaseUser.uid}/${category}/${randomUUID()}.${filePolicy.extension}`;
-      await r2.send(new PutObjectCommand({
-        Bucket: r2BucketName,
-        Key: objectKey,
-        Body: req.body,
-        ContentType: contentType,
-        ContentLength: size,
-        CacheControl: "public, max-age=31536000, immutable",
-      }));
       const encodedKey = objectKey.split("/").map(encodeURIComponent).join("/");
-      return res.json({ publicUrl: `${r2PublicBaseUrl}/${encodedKey}` });
+      try {
+        await r2.send(new PutObjectCommand({
+          Bucket: r2BucketName,
+          Key: objectKey,
+          Body: req.body,
+          ContentType: contentType,
+          ContentLength: size,
+          CacheControl: "public, max-age=31536000, immutable",
+        }));
+        return res.json({ publicUrl: `${r2PublicBaseUrl}/${encodedKey}` });
+      } catch (r2Error) {
+        console.error("R2 upload failed, trying Supabase:", r2Error.message);
+        if (!supabaseUrl || !supabaseSecretKey) {
+          throw r2Error;
+        }
+        const supabaseResponse = await fetch(
+          `${supabaseUrl}/storage/v1/object/avatars/${encodedKey}`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${supabaseSecretKey}`,
+              apikey: supabaseSecretKey,
+              "Content-Type": contentType,
+              "Content-Length": String(size),
+              "Cache-Control": "public, max-age=31536000, immutable",
+              "x-upsert": "false",
+            },
+            body: req.body,
+          },
+        );
+        if (!supabaseResponse.ok) {
+          const details = await supabaseResponse.text();
+          console.error("Supabase upload failed:", details);
+          throw r2Error;
+        }
+        return res.json({
+          publicUrl: `${supabaseUrl}/storage/v1/object/public/avatars/${encodedKey}`,
+        });
+      }
     } catch (error) {
       console.error("R2 server upload failed:", error);
       return res.status(502).json({ error: "R2 သို့ ဖိုင်တင်မရပါ။" });
