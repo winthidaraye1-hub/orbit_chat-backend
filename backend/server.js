@@ -5,7 +5,7 @@ import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { initializeApp, cert } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
-import { getFirestore } from "firebase-admin/firestore";
+import { FieldValue, getFirestore } from "firebase-admin/firestore";
 import { readFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
@@ -103,6 +103,187 @@ async function requireFirebaseUser(req, res, next) {
     return res.status(401).json({ error: "အကောင့်အတည်ပြုမရပါ။ ပြန်ဝင်ပြီး ထပ်ကြိုးစားပါ။" });
   }
 }
+
+function getFriendRefs(firstUid, secondUid) {
+  const [first, second] = [firstUid, secondUid].sort();
+  const pairId = `${first.length}:${first}${second.length}:${second}`;
+  return {
+    friendship: firebaseDb.collection("friendships").doc(pairId),
+    request: firebaseDb.collection("friendRequests").doc(pairId),
+  };
+}
+
+app.get("/api/friends", requireFirebaseUser, async (req, res) => {
+  const userId = typeof req.query.userId === "string"
+    ? req.query.userId
+    : req.firebaseUser.uid;
+  if (!userId) {
+    return res.status(400).json({ error: "User ID မမှန်ကန်ပါ။" });
+  }
+
+  try {
+    const [friendships, incomingRequests] = await Promise.all([
+      firebaseDb.collection("friendships")
+        .where("memberIds", "array-contains", userId)
+        .limit(100)
+        .get(),
+      userId === req.firebaseUser.uid
+        ? firebaseDb.collection("friendRequests")
+          .where("recipientId", "==", userId)
+          .limit(100)
+          .get()
+        : Promise.resolve(null),
+    ]);
+    const friends = friendships.docs
+      .flatMap((doc) => doc.data().memberIds || [])
+      .filter((memberId) => memberId !== userId);
+    const incoming = incomingRequests?.docs
+      .map((doc) => doc.data().requesterId)
+      .filter((requesterId) => typeof requesterId === "string") || [];
+    return res.json({ friends, incoming });
+  } catch (error) {
+    console.error("Friend list load failed:", error);
+    return res.status(500).json({ error: "မိတ်ဆွေစာရင်း ဖတ်မရပါ။" });
+  }
+});
+
+app.get("/api/friends/status", requireFirebaseUser, async (req, res) => {
+  const otherUserId = req.query.userId;
+  const currentUserId = req.firebaseUser.uid;
+  if (
+    typeof otherUserId !== "string" ||
+    otherUserId.length === 0 ||
+    otherUserId === currentUserId
+  ) {
+    return res.status(400).json({ error: "User ID မမှန်ကန်ပါ။" });
+  }
+
+  try {
+    const refs = getFriendRefs(currentUserId, otherUserId);
+    const [friendship, request] = await Promise.all([
+      refs.friendship.get(),
+      refs.request.get(),
+    ]);
+    if (friendship.exists) return res.json({ status: "friends" });
+    const requestData = request.data();
+    if (!requestData) return res.json({ status: "none" });
+    return res.json({
+      status: requestData.requesterId === currentUserId
+        ? "outgoing"
+        : "incoming",
+    });
+  } catch (error) {
+    console.error("Friend status load failed:", error);
+    return res.status(500).json({ error: "မိတ်ဆွေအခြေအနေ ဖတ်မရပါ။" });
+  }
+});
+
+app.post("/api/friends/request", requireFirebaseUser, async (req, res) => {
+  const currentUserId = req.firebaseUser.uid;
+  const otherUserId = req.body?.userId;
+  if (
+    typeof otherUserId !== "string" ||
+    otherUserId.length === 0 ||
+    otherUserId === currentUserId
+  ) {
+    return res.status(400).json({ error: "User ID မမှန်ကန်ပါ။" });
+  }
+
+  try {
+    const profile = await firebaseDb
+      .collection("publicProfiles")
+      .doc(otherUserId)
+      .get();
+    if (!profile.exists) {
+      return res.status(404).json({ error: "အကောင့်ကို မတွေ့ပါ။" });
+    }
+
+    const refs = getFriendRefs(currentUserId, otherUserId);
+    const status = await firebaseDb.runTransaction(async (transaction) => {
+      const [friendship, request] = await Promise.all([
+        transaction.get(refs.friendship),
+        transaction.get(refs.request),
+      ]);
+      if (friendship.exists) return "friends";
+      const existing = request.data();
+      if (existing) {
+        return existing.requesterId === currentUserId
+          ? "outgoing"
+          : "incoming";
+      }
+      transaction.create(refs.request, {
+        requesterId: currentUserId,
+        recipientId: otherUserId,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+      return "outgoing";
+    });
+    return res.json({ status });
+  } catch (error) {
+    console.error("Friend request creation failed:", error);
+    return res.status(500).json({ error: "မိတ်ဆွေတောင်းဆိုမှု မပို့နိုင်ပါ။" });
+  }
+});
+
+app.post("/api/friends/respond", requireFirebaseUser, async (req, res) => {
+  const currentUserId = req.firebaseUser.uid;
+  const otherUserId = req.body?.userId;
+  const action = req.body?.action;
+  if (
+    typeof otherUserId !== "string" ||
+    otherUserId.length === 0 ||
+    otherUserId === currentUserId ||
+    !["accept", "decline", "cancel"].includes(action)
+  ) {
+    return res.status(400).json({ error: "Friend request အချက်အလက် မမှန်ကန်ပါ။" });
+  }
+
+  try {
+    const refs = getFriendRefs(currentUserId, otherUserId);
+    const result = await firebaseDb.runTransaction(async (transaction) => {
+      const [request, friendship] = await Promise.all([
+        transaction.get(refs.request),
+        transaction.get(refs.friendship),
+      ]);
+      const requestData = request.data();
+      if (!requestData) {
+        return action === "accept" && friendship.exists
+          ? "friends"
+          : "missing";
+      }
+      const isRecipient = requestData.recipientId === currentUserId;
+      const isRequester = requestData.requesterId === currentUserId;
+      if (
+        ((action === "accept" || action === "decline") && !isRecipient) ||
+        (action === "cancel" && !isRequester)
+      ) {
+        return "forbidden";
+      }
+      if (action === "accept") {
+        if (!friendship.exists) {
+          transaction.create(refs.friendship, {
+            memberIds: [currentUserId, otherUserId].sort(),
+            createdAt: FieldValue.serverTimestamp(),
+          });
+        }
+        transaction.delete(refs.request);
+        return "friends";
+      }
+      transaction.delete(refs.request);
+      return "none";
+    });
+    if (result === "missing") {
+      return res.status(404).json({ error: "Friend request မရှိတော့ပါ။" });
+    }
+    if (result === "forbidden") {
+      return res.status(403).json({ error: "ဤတောင်းဆိုမှုကို လုပ်ခွင့်မရှိပါ။" });
+    }
+    return res.json({ status: result });
+  } catch (error) {
+    console.error("Friend request response failed:", error);
+    return res.status(500).json({ error: "Friend request ကို မလုပ်ဆောင်နိုင်ပါ။" });
+  }
+});
 
 app.post("/api/agora-token", requireFirebaseUser, async (req, res) => {
   const { chatId, callId } = req.body;
@@ -207,8 +388,8 @@ app.post("/api/storage/presign", requireFirebaseUser, async (req, res) => {
 
 app.put(
   "/api/storage/upload",
-  express.raw({ type: "*/*", limit: "250mb" }),
   requireFirebaseUser,
+  express.raw({ type: "*/*", limit: "250mb" }),
   async (req, res) => {
     const category = typeof req.query.category === "string"
       ? req.query.category

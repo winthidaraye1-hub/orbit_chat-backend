@@ -5,7 +5,27 @@ import 'package:image_picker/image_picker.dart';
 
 import 'app_theme.dart';
 import 'app_language.dart';
+import 'friend_service.dart';
 import 'media_upload_service.dart';
+
+class _ProfileFriendsData {
+  const _ProfileFriendsData({required this.friends, required this.incoming});
+
+  final List<_ProfileFriend> friends;
+  final List<_ProfileFriend> incoming;
+}
+
+class _ProfileFriend {
+  const _ProfileFriend({
+    required this.userId,
+    required this.displayName,
+    required this.photoUrl,
+  });
+
+  final String userId;
+  final String displayName;
+  final String photoUrl;
+}
 
 typedef ProfilePostBuilder =
     Widget Function(
@@ -31,7 +51,10 @@ class ProfilePage extends StatefulWidget {
 
 class _ProfilePageState extends State<ProfilePage> {
   bool _uploadingImage = false;
+  bool _friendActionInProgress = false;
   Future<String?>? _privateUsername;
+  late Future<_ProfileFriendsData> _friendsFuture;
+  Future<FriendStatus>? _friendStatusFuture;
 
   bool get _isOwnProfile =>
       FirebaseAuth.instance.currentUser?.uid == widget.userId;
@@ -39,6 +62,10 @@ class _ProfilePageState extends State<ProfilePage> {
   @override
   void initState() {
     super.initState();
+    _friendsFuture = _loadFriendData();
+    if (!_isOwnProfile) {
+      _friendStatusFuture = FriendService.getStatus(widget.userId);
+    }
     if (_isOwnProfile) {
       _privateUsername = FirebaseFirestore.instance
           .collection('users')
@@ -46,6 +73,365 @@ class _ProfilePageState extends State<ProfilePage> {
           .get()
           .then((snapshot) => snapshot.data()?['username']?.toString());
     }
+  }
+
+  @override
+  void didUpdateWidget(covariant ProfilePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.userId != widget.userId) {
+      _friendsFuture = _loadFriendData();
+      _friendStatusFuture = _isOwnProfile
+          ? null
+          : FriendService.getStatus(widget.userId);
+    }
+  }
+
+  Future<_ProfileFriendsData> _loadFriendData() async {
+    final overview = await FriendService.loadFriends(widget.userId);
+    final friends = await _loadFriendProfiles(overview.friends);
+    final incoming = _isOwnProfile
+        ? await _loadFriendProfiles(overview.incoming)
+        : <_ProfileFriend>[];
+    return _ProfileFriendsData(friends: friends, incoming: incoming);
+  }
+
+  Future<List<_ProfileFriend>> _loadFriendProfiles(List<String> userIds) async {
+    final ids = userIds.toSet().toList();
+    final profiles = <String, _ProfileFriend>{};
+    final collection = FirebaseFirestore.instance.collection('publicProfiles');
+
+    for (var start = 0; start < ids.length; start += 30) {
+      final end = start + 30 < ids.length ? start + 30 : ids.length;
+      final snapshot = await collection
+          .where(FieldPath.documentId, whereIn: ids.sublist(start, end))
+          .get();
+      for (final doc in snapshot.docs) {
+        final profile = doc.data();
+        profiles[doc.id] = _ProfileFriend(
+          userId: doc.id,
+          displayName: (profile['displayName'] ?? 'BoAungDin User').toString(),
+          photoUrl: (profile['photoUrl'] ?? '').toString(),
+        );
+      }
+    }
+
+    final result = <_ProfileFriend>[];
+    for (final id in ids) {
+      final profile = profiles[id];
+      if (profile != null) result.add(profile);
+    }
+    return result;
+  }
+
+  Future<void> _performFriendAction({
+    required String userId,
+    required String action,
+  }) async {
+    if (_friendActionInProgress) return;
+    setState(() => _friendActionInProgress = true);
+    try {
+      if (action == 'request') {
+        await FriendService.sendRequest(userId);
+      } else {
+        await FriendService.respond(userId: userId, action: action);
+      }
+      if (!mounted) return;
+      setState(() {
+        _friendActionInProgress = false;
+        _friendsFuture = _loadFriendData();
+        if (!_isOwnProfile) {
+          _friendStatusFuture = FriendService.getStatus(widget.userId);
+        }
+      });
+      _showNotice(switch (action) {
+        'request' => 'မိတ်ဆွေတောင်းဆိုမှု ပို့ပြီးပါပြီ။',
+        'accept' => 'မိတ်ဆွေတောင်းဆိုမှုကို လက်ခံပြီးပါပြီ။',
+        'decline' => 'မိတ်ဆွေတောင်းဆိုမှုကို ပယ်ဖျက်ပြီးပါပြီ။',
+        _ => 'မိတ်ဆွေတောင်းဆိုမှုကို ပယ်ဖျက်ပြီးပါပြီ။',
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _friendActionInProgress = false);
+      _showNotice('မိတ်ဆွေတောင်းဆိုမှု မအောင်မြင်ပါ: $error');
+    }
+  }
+
+  void _openFriendProfile(String userId) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ProfilePage(
+          userId: userId,
+          postBuilder: widget.postBuilder,
+          onSignOut: widget.onSignOut,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFriendAction() {
+    final future = _friendStatusFuture;
+    if (future == null) return const SizedBox.shrink();
+    return FutureBuilder<FriendStatus>(
+      future: future,
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return Row(
+            children: [
+              Text(
+                'မိတ်ဆွေအခြေအနေ ဖတ်မရပါ။',
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.error,
+                  fontSize: 12,
+                ),
+              ),
+              TextButton(
+                onPressed: () => setState(
+                  () => _friendStatusFuture = FriendService.getStatus(
+                    widget.userId,
+                  ),
+                ),
+                child: const Text('ပြန်စမ်းရန်'),
+              ),
+            ],
+          );
+        }
+        if (!snapshot.hasData) {
+          return const Padding(
+            padding: EdgeInsets.symmetric(vertical: 8),
+            child: SizedBox(
+              width: 20,
+              height: 20,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+          );
+        }
+
+        final status = snapshot.data!;
+        if (status == FriendStatus.friends) {
+          return const Chip(
+            avatar: Icon(Icons.people_alt_outlined, size: 18),
+            label: Text('မိတ်ဆွေဖြစ်ပြီး'),
+          );
+        }
+        if (status == FriendStatus.outgoing) {
+          return Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 4,
+            children: [
+              const Chip(
+                avatar: Icon(Icons.hourglass_top, size: 18),
+                label: Text('တောင်းဆိုထားသည်'),
+              ),
+              TextButton(
+                onPressed: _friendActionInProgress
+                    ? null
+                    : () => _performFriendAction(
+                        userId: widget.userId,
+                        action: 'cancel',
+                      ),
+                child: const Text('ပယ်ဖျက်'),
+              ),
+            ],
+          );
+        }
+        if (status == FriendStatus.incoming) {
+          return Wrap(
+            spacing: 8,
+            children: [
+              FilledButton.icon(
+                onPressed: _friendActionInProgress
+                    ? null
+                    : () => _performFriendAction(
+                        userId: widget.userId,
+                        action: 'accept',
+                      ),
+                icon: const Icon(Icons.person_add_alt_1, size: 18),
+                label: const Text('လက်ခံမည်'),
+              ),
+              OutlinedButton(
+                onPressed: _friendActionInProgress
+                    ? null
+                    : () => _performFriendAction(
+                        userId: widget.userId,
+                        action: 'decline',
+                      ),
+                child: const Text('ပယ်ဖျက်'),
+              ),
+            ],
+          );
+        }
+        return FilledButton.icon(
+          onPressed: _friendActionInProgress
+              ? null
+              : () => _performFriendAction(
+                  userId: widget.userId,
+                  action: 'request',
+                ),
+          icon: const Icon(Icons.person_add_alt_1, size: 18),
+          label: const Text('မိတ်ဆွေတောင်းဆိုရန်'),
+        );
+      },
+    );
+  }
+
+  Widget _buildFriendsSection(Color foregroundColor) {
+    return FutureBuilder<_ProfileFriendsData>(
+      future: _friendsFuture,
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(18, 8, 18, 12),
+            child: Row(
+              children: [
+                Expanded(child: Text('မိတ်ဆွေစာရင်း ဖတ်မရပါ။')),
+                TextButton(
+                  onPressed: () =>
+                      setState(() => _friendsFuture = _loadFriendData()),
+                  child: const Text('ပြန်စမ်းရန်'),
+                ),
+              ],
+            ),
+          );
+        }
+        if (!snapshot.hasData) {
+          return const SizedBox(height: 8);
+        }
+
+        final data = snapshot.data!;
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(18, 8, 18, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                appText(context, 'Friends', 'မိတ်ဆွေများ'),
+                style: TextStyle(
+                  color: foregroundColor,
+                  fontSize: 17,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              const SizedBox(height: 8),
+              if (data.friends.isEmpty)
+                Text(
+                  'မိတ်ဆွေမရှိသေးပါ။',
+                  style: TextStyle(
+                    color: foregroundColor.withValues(alpha: 0.65),
+                  ),
+                )
+              else
+                SizedBox(
+                  height: 80,
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    itemCount: data.friends.length,
+                    separatorBuilder: (_, _) => const SizedBox(width: 14),
+                    itemBuilder: (context, index) {
+                      final friend = data.friends[index];
+                      final initial = friend.displayName.trim().isEmpty
+                          ? 'S'
+                          : String.fromCharCode(
+                              friend.displayName.trim().runes.first,
+                            ).toUpperCase();
+                      return SizedBox(
+                        width: 58,
+                        child: InkWell(
+                          onTap: () => _openFriendProfile(friend.userId),
+                          borderRadius: BorderRadius.circular(12),
+                          child: Column(
+                            children: [
+                              CircleAvatar(
+                                radius: 24,
+                                backgroundImage: friend.photoUrl.isEmpty
+                                    ? null
+                                    : NetworkImage(friend.photoUrl),
+                                child: friend.photoUrl.isEmpty
+                                    ? Text(initial)
+                                    : null,
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                friend.displayName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 11),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              if (_isOwnProfile && data.incoming.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text(
+                  'မိတ်ဆွေတောင်းဆိုမှုများ',
+                  style: TextStyle(
+                    color: foregroundColor,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                for (final request in data.incoming)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: CircleAvatar(
+                      backgroundImage: request.photoUrl.isEmpty
+                          ? null
+                          : NetworkImage(request.photoUrl),
+                      child: request.photoUrl.isEmpty
+                          ? Text(
+                              request.displayName.trim().isEmpty
+                                  ? 'S'
+                                  : String.fromCharCode(
+                                      request.displayName.trim().runes.first,
+                                    ).toUpperCase(),
+                            )
+                          : null,
+                    ),
+                    title: Text(
+                      request.displayName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: Wrap(
+                      spacing: 2,
+                      children: [
+                        IconButton(
+                          tooltip: 'လက်ခံမည်',
+                          onPressed: _friendActionInProgress
+                              ? null
+                              : () => _performFriendAction(
+                                  userId: request.userId,
+                                  action: 'accept',
+                                ),
+                          icon: const Icon(
+                            Icons.check_circle_outline,
+                            color: appGreen,
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'ပယ်ဖျက်',
+                          onPressed: _friendActionInProgress
+                              ? null
+                              : () => _performFriendAction(
+                                  userId: request.userId,
+                                  action: 'decline',
+                                ),
+                          icon: const Icon(
+                            Icons.cancel_outlined,
+                            color: appRed,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ],
+          ),
+        );
+      },
+    );
   }
 
   void _showNotice(String message) {
@@ -534,104 +920,124 @@ class _ProfilePageState extends State<ProfilePage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Stack(
-                      children: [
-                        SizedBox(
-                          width: double.infinity,
-                          height: 210,
-                          child: bannerUrl.isEmpty
-                              ? const DecoratedBox(
-                                  decoration: BoxDecoration(
-                                    gradient: LinearGradient(
-                                      colors: [appYellow, appGreen, appRed],
-                                      begin: Alignment.topLeft,
-                                      end: Alignment.bottomRight,
-                                    ),
-                                  ),
-                                )
-                              : Image.network(
-                                  bannerUrl,
-                                  fit: BoxFit.cover,
-                                  errorBuilder: (_, _, _) => const DecoratedBox(
+                    SizedBox(
+                      height: 252,
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          Positioned(
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            height: 210,
+                            child: bannerUrl.isEmpty
+                                ? const DecoratedBox(
                                     decoration: BoxDecoration(
                                       gradient: LinearGradient(
                                         colors: [appYellow, appGreen, appRed],
+                                        begin: Alignment.topLeft,
+                                        end: Alignment.bottomRight,
                                       ),
                                     ),
-                                  ),
-                                ),
-                        ),
-                        Positioned(
-                          left: 16,
-                          top: 16,
-                          child: Stack(
-                            children: [
-                              CircleAvatar(
-                                radius: 43,
-                                backgroundColor: const Color(0xFF26362E),
-                                backgroundImage: photoUrl.isEmpty
-                                    ? null
-                                    : NetworkImage(photoUrl),
-                                child: photoUrl.isEmpty
-                                    ? Text(
-                                        initial,
-                                        style: const TextStyle(
-                                          color: appYellow,
-                                          fontSize: 28,
-                                          fontWeight: FontWeight.bold,
-                                        ),
-                                      )
-                                    : null,
-                              ),
-                              if (_isOwnProfile)
-                                Positioned(
-                                  right: 0,
-                                  bottom: 0,
-                                  child: InkWell(
-                                    onTap: _uploadingImage
-                                        ? null
-                                        : () => _uploadProfileImage(
-                                            banner: false,
+                                  )
+                                : Image.network(
+                                    bannerUrl,
+                                    fit: BoxFit.cover,
+                                    errorBuilder: (_, _, _) =>
+                                        const DecoratedBox(
+                                          decoration: BoxDecoration(
+                                            gradient: LinearGradient(
+                                              colors: [
+                                                appYellow,
+                                                appGreen,
+                                                appRed,
+                                              ],
+                                            ),
                                           ),
-                                    borderRadius: BorderRadius.circular(20),
-                                    child: Container(
-                                      padding: const EdgeInsets.all(6),
-                                      decoration: const BoxDecoration(
-                                        color: appYellow,
-                                        shape: BoxShape.circle,
-                                      ),
-                                      child: const Icon(
-                                        Icons.camera_alt_outlined,
-                                        color: Colors.white,
-                                        size: 15,
+                                        ),
+                                  ),
+                          ),
+                          Positioned(
+                            left: 0,
+                            bottom: 0,
+                            child: Stack(
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.all(3),
+                                  decoration: BoxDecoration(
+                                    color: Theme.of(
+                                      context,
+                                    ).scaffoldBackgroundColor,
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: CircleAvatar(
+                                    radius: 43,
+                                    backgroundColor: const Color(0xFF26362E),
+                                    backgroundImage: photoUrl.isEmpty
+                                        ? null
+                                        : NetworkImage(photoUrl),
+                                    child: photoUrl.isEmpty
+                                        ? Text(
+                                            initial,
+                                            style: const TextStyle(
+                                              color: appYellow,
+                                              fontSize: 28,
+                                              fontWeight: FontWeight.bold,
+                                            ),
+                                          )
+                                        : null,
+                                  ),
+                                ),
+                                if (_isOwnProfile)
+                                  Positioned(
+                                    right: 0,
+                                    bottom: 0,
+                                    child: InkWell(
+                                      onTap: _uploadingImage
+                                          ? null
+                                          : () => _uploadProfileImage(
+                                              banner: false,
+                                            ),
+                                      borderRadius: BorderRadius.circular(20),
+                                      child: Container(
+                                        padding: const EdgeInsets.all(6),
+                                        decoration: const BoxDecoration(
+                                          color: appYellow,
+                                          shape: BoxShape.circle,
+                                        ),
+                                        child: const Icon(
+                                          Icons.camera_alt_outlined,
+                                          color: Colors.white,
+                                          size: 15,
+                                        ),
                                       ),
                                     ),
                                   ),
-                                ),
-                            ],
-                          ),
-                        ),
-                        if (_isOwnProfile)
-                          Positioned(
-                            right: 14,
-                            bottom: 14,
-                            child: IconButton.filledTonal(
-                              tooltip: 'Banner ပုံပြောင်းရန်',
-                              onPressed: _uploadingImage
-                                  ? null
-                                  : () => _uploadProfileImage(banner: true),
-                              icon: _uploadingImage
-                                  ? const SizedBox(
-                                      width: 18,
-                                      height: 18,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                      ),
-                                    )
-                                  : const Icon(Icons.photo_camera_outlined),
+                              ],
                             ),
                           ),
-                      ],
+                          if (_isOwnProfile)
+                            Positioned(
+                              right: 14,
+                              bottom: 52,
+                              child: IconButton.filledTonal(
+                                tooltip: 'Banner ပုံပြောင်းရန်',
+                                onPressed: _uploadingImage
+                                    ? null
+                                    : () => _uploadProfileImage(banner: true),
+                                icon: _uploadingImage
+                                    ? const SizedBox(
+                                        width: 18,
+                                        height: 18,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                        ),
+                                      )
+                                    : const Icon(Icons.photo_camera_outlined),
+                              ),
+                            ),
+                        ],
+                      ),
                     ),
                     Padding(
                       padding: const EdgeInsets.fromLTRB(18, 16, 18, 0),
@@ -674,6 +1080,7 @@ class _ProfilePageState extends State<ProfilePage> {
                                 );
                               },
                             ),
+                          if (!_isOwnProfile) _buildFriendAction(),
                         ],
                       ),
                     ),
@@ -687,6 +1094,7 @@ class _ProfilePageState extends State<ProfilePage> {
                           ),
                         ),
                       ),
+                    _buildFriendsSection(foregroundColor),
                     Padding(
                       padding: const EdgeInsets.fromLTRB(18, 8, 18, 12),
                       child: Text(
