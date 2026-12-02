@@ -203,47 +203,89 @@ app.post("/api/storage/presign", requireFirebaseUser, async (req, res) => {
   }
 });
 
-app.put("/api/storage/upload", requireFirebaseUser, async (req, res) => {
-  const category = typeof req.query.category === "string"
-    ? req.query.category
-    : "";
-  const contentType = typeof req.query.contentType === "string"
-    ? req.query.contentType
-    : "";
-  const size = Number(req.query.size);
-  const filePolicy = uploadPolicies.get(category)?.get(contentType);
-
-  if (
-    !filePolicy ||
-    !Number.isSafeInteger(size) ||
-    size <= 0 ||
-    size > filePolicy.maxBytes
-  ) {
-    return res.status(400).json({ error: "ဖိုင်အမျိုးအစား သို့မဟုတ် အရွယ်အစား မမှန်ကန်ပါ။" });
-  }
-
-  if (Number(req.headers["content-length"]) !== size) {
-    return res.status(400).json({ error: "ဖိုင်အရွယ်အစား မပြည့်စုံပါ။" });
+app.get("/api/storage/test-r2", async (_req, res) => {
+  const missing = [
+    ["R2_ACCOUNT_ID", r2AccountId],
+    ["R2_ACCESS_KEY_ID", r2AccessKeyId],
+    ["R2_SECRET_ACCESS_KEY", r2SecretAccessKey],
+    ["R2_BUCKET_NAME", r2BucketName],
+    ["R2_PUBLIC_BASE_URL", r2PublicBaseUrl],
+  ].filter(([, value]) => !value).map(([name]) => name);
+  if (missing.length > 0) {
+    return res.status(503).json({ error: "R2 env thiếu", missing });
   }
 
   try {
-    const objectKey =
-      `users/${req.firebaseUser.uid}/${category}/${randomUUID()}.${filePolicy.extension}`;
     await r2.send(new PutObjectCommand({
       Bucket: r2BucketName,
-      Key: objectKey,
-      Body: req,
-      ContentType: contentType,
-      ContentLength: size,
-      CacheControl: "public, max-age=31536000, immutable",
+      Key: ".sukachat-r2-connectivity-test",
+      Body: "ok",
+      ContentType: "text/plain",
+      ContentLength: 2,
     }));
-    const encodedKey = objectKey.split("/").map(encodeURIComponent).join("/");
-    return res.json({ publicUrl: `${r2PublicBaseUrl}/${encodedKey}` });
+    return res.json({ ok: true, bucket: r2BucketName });
   } catch (error) {
-    console.error("R2 server upload failed:", error);
-    return res.status(502).json({ error: "R2 သို့ ဖိုင်တင်မရပါ။" });
+    return res.status(502).json({
+      error: "R2_CONNECTION_FAILED",
+      code: error.name || null,
+      status: error.$metadata?.httpStatusCode || null,
+      message: error.message || null,
+    });
   }
 });
+
+app.put(
+  "/api/storage/upload",
+  express.raw({ type: "*/*", limit: "250mb" }),
+  requireFirebaseUser,
+  async (req, res) => {
+    const category = typeof req.query.category === "string"
+      ? req.query.category
+      : "";
+    const contentType = typeof req.query.contentType === "string"
+      ? req.query.contentType
+      : "";
+    const size = Number(req.query.size);
+    const filePolicy = uploadPolicies.get(category)?.get(contentType);
+
+    if (
+      !filePolicy ||
+      !Number.isSafeInteger(size) ||
+      size <= 0 ||
+      size > filePolicy.maxBytes
+    ) {
+      return res.status(400).json({
+        error: "ဖိုင်အမျိုးအစား သို့မဟုတ် အရွယ်အစား မမှန်ကန်ပါ။",
+      });
+    }
+
+    if (
+      !Buffer.isBuffer(req.body) ||
+      req.body.length !== size ||
+      Number(req.headers["content-length"]) !== size
+    ) {
+      return res.status(400).json({ error: "ဖိုင်အရွယ်အစား မပြည့်စုံပါ။" });
+    }
+
+    try {
+      const objectKey =
+        `users/${req.firebaseUser.uid}/${category}/${randomUUID()}.${filePolicy.extension}`;
+      await r2.send(new PutObjectCommand({
+        Bucket: r2BucketName,
+        Key: objectKey,
+        Body: req.body,
+        ContentType: contentType,
+        ContentLength: size,
+        CacheControl: "public, max-age=31536000, immutable",
+      }));
+      const encodedKey = objectKey.split("/").map(encodeURIComponent).join("/");
+      return res.json({ publicUrl: `${r2PublicBaseUrl}/${encodedKey}` });
+    } catch (error) {
+      console.error("R2 server upload failed:", error);
+      return res.status(502).json({ error: "R2 သို့ ဖိုင်တင်မရပါ။" });
+    }
+  },
+);
 
 // Existing Suka AI endpoint.
 app.post("/api/ai-chat", async (req, res) => {
