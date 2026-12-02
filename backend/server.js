@@ -205,37 +205,6 @@ app.post("/api/storage/presign", requireFirebaseUser, async (req, res) => {
   }
 });
 
-app.get("/api/storage/test-r2", async (_req, res) => {
-  const missing = [
-    ["R2_ACCOUNT_ID", r2AccountId],
-    ["R2_ACCESS_KEY_ID", r2AccessKeyId],
-    ["R2_SECRET_ACCESS_KEY", r2SecretAccessKey],
-    ["R2_BUCKET_NAME", r2BucketName],
-    ["R2_PUBLIC_BASE_URL", r2PublicBaseUrl],
-  ].filter(([, value]) => !value).map(([name]) => name);
-  if (missing.length > 0) {
-    return res.status(503).json({ error: "R2 env thiếu", missing });
-  }
-
-  try {
-    await r2.send(new PutObjectCommand({
-      Bucket: r2BucketName,
-      Key: ".sukachat-r2-connectivity-test",
-      Body: "ok",
-      ContentType: "text/plain",
-      ContentLength: 2,
-    }));
-    return res.json({ ok: true, bucket: r2BucketName });
-  } catch (error) {
-    return res.status(502).json({
-      error: "R2_CONNECTION_FAILED",
-      code: error.name || null,
-      status: error.$metadata?.httpStatusCode || null,
-      message: error.message || null,
-    });
-  }
-});
-
 app.put(
   "/api/storage/upload",
   express.raw({ type: "*/*", limit: "250mb" }),
@@ -286,7 +255,9 @@ app.put(
       } catch (r2Error) {
         console.error("R2 upload failed, trying Supabase:", r2Error.message);
         if (!supabaseUrl || !supabaseSecretKey) {
-          throw r2Error;
+          return res.status(503).json({
+            error: "R2 ချိတ်မရပါ။ Render မှ SUPABASE_URL နှင့် SUPABASE_SECRET_KEY ကို စစ်ပါ။",
+          });
         }
         const supabaseResponse = await fetch(
           `${supabaseUrl}/storage/v1/object/avatars/${encodedKey}`,
@@ -306,7 +277,9 @@ app.put(
         if (!supabaseResponse.ok) {
           const details = await supabaseResponse.text();
           console.error("Supabase upload failed:", details);
-          throw r2Error;
+          return res.status(502).json({
+            error: `Supabase ဖိုင်တင်မရပါ (${supabaseResponse.status})။ Bucket access ကို စစ်ပါ။`,
+          });
         }
         return res.json({
           publicUrl: `${supabaseUrl}/storage/v1/object/public/avatars/${encodedKey}`,
