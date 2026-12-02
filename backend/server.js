@@ -52,6 +52,7 @@ if (
 const r2 = new S3Client({
   region: "auto",
   endpoint: `https://${r2AccountId}.r2.cloudflarestorage.com`,
+  forcePathStyle: true,
   credentials: {
     accessKeyId: r2AccessKeyId,
     secretAccessKey: r2SecretAccessKey,
