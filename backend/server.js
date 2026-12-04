@@ -113,6 +113,121 @@ function getFriendRefs(firstUid, secondUid) {
   };
 }
 
+function getBlockRef(blockerUid, blockedUid) {
+  const blockId = `${blockerUid.length}:${blockerUid}${blockedUid.length}:${blockedUid}`;
+  return firebaseDb.collection("userBlocks").doc(blockId);
+}
+
+async function getBlockState(firstUid, secondUid) {
+  const [firstBlocksSecond, secondBlocksFirst] = await Promise.all([
+    getBlockRef(firstUid, secondUid).get(),
+    getBlockRef(secondUid, firstUid).get(),
+  ]);
+  return {
+    blockedByMe: firstBlocksSecond.exists,
+    blockedMe: secondBlocksFirst.exists,
+  };
+}
+
+app.get("/api/blocks", requireFirebaseUser, async (req, res) => {
+  const userId = req.firebaseUser.uid;
+  try {
+    const [blocked, blockedBy] = await Promise.all([
+      firebaseDb.collection("userBlocks")
+        .where("blockerId", "==", userId)
+        .limit(200)
+        .get(),
+      firebaseDb.collection("userBlocks")
+        .where("blockedId", "==", userId)
+        .limit(200)
+        .get(),
+    ]);
+    return res.json({
+      blocked: blocked.docs
+        .map((doc) => doc.data().blockedId)
+        .filter((id) => typeof id === "string" && id.length > 0),
+      blockedBy: blockedBy.docs
+        .map((doc) => doc.data().blockerId)
+        .filter((id) => typeof id === "string" && id.length > 0),
+    });
+  } catch (error) {
+    console.error("Blocked users load failed:", error);
+    return res.status(500).json({ error: "Block စာရင်း ဖတ်မရပါ။" });
+  }
+});
+
+app.get("/api/blocks/status", requireFirebaseUser, async (req, res) => {
+  const otherUserId = req.query.userId;
+  const currentUserId = req.firebaseUser.uid;
+  if (
+    typeof otherUserId !== "string" ||
+    otherUserId.length === 0 ||
+    otherUserId === currentUserId
+  ) {
+    return res.status(400).json({ error: "User ID မမှန်ကန်ပါ။" });
+  }
+  try {
+    return res.json(await getBlockState(currentUserId, otherUserId));
+  } catch (error) {
+    console.error("Block status load failed:", error);
+    return res.status(500).json({ error: "Block အခြေအနေ ဖတ်မရပါ။" });
+  }
+});
+
+app.post("/api/blocks", requireFirebaseUser, async (req, res) => {
+  const currentUserId = req.firebaseUser.uid;
+  const otherUserId = req.body?.userId;
+  const action = req.body?.action;
+  if (
+    typeof otherUserId !== "string" ||
+    otherUserId.length === 0 ||
+    otherUserId === currentUserId ||
+    !["block", "unblock"].includes(action)
+  ) {
+    return res.status(400).json({ error: "Block အချက်အလက် မမှန်ကန်ပါ။" });
+  }
+
+  try {
+    if (action === "block") {
+      const profile = await firebaseDb
+        .collection("publicProfiles")
+        .doc(otherUserId)
+        .get();
+      if (!profile.exists) {
+        return res.status(404).json({ error: "အကောင့်ကို မတွေ့ပါ။" });
+      }
+    }
+
+    const blockRef = getBlockRef(currentUserId, otherUserId);
+    const { friendship, request } = getFriendRefs(currentUserId, otherUserId);
+    await firebaseDb.runTransaction(async (transaction) => {
+      if (action === "unblock") {
+        transaction.delete(blockRef);
+        return;
+      }
+      const [existingBlock, existingFriendship, existingRequest] =
+        await Promise.all([
+          transaction.get(blockRef),
+          transaction.get(friendship),
+          transaction.get(request),
+        ]);
+      if (!existingBlock.exists) {
+        transaction.create(blockRef, {
+          blockerId: currentUserId,
+          blockedId: otherUserId,
+          createdAt: FieldValue.serverTimestamp(),
+        });
+      }
+      if (existingFriendship.exists) transaction.delete(friendship);
+      if (existingRequest.exists) transaction.delete(request);
+    });
+    return res.json({ status: action === "block" ? "blocked" : "unblocked" });
+  } catch (error) {
+    console.error("Block update failed:", error);
+    return res.status(500).json({ error: "Block အခြေအနေ သိမ်းမရပါ။" });
+  }
+});
+
 app.get("/api/friends", requireFirebaseUser, async (req, res) => {
   const userId = typeof req.query.userId === "string"
     ? req.query.userId
@@ -160,10 +275,14 @@ app.get("/api/friends/status", requireFirebaseUser, async (req, res) => {
 
   try {
     const refs = getFriendRefs(currentUserId, otherUserId);
-    const [friendship, request] = await Promise.all([
+    const [friendship, request, blockState] = await Promise.all([
       refs.friendship.get(),
       refs.request.get(),
+      getBlockState(currentUserId, otherUserId),
     ]);
+    if (blockState.blockedByMe || blockState.blockedMe) {
+      return res.json({ status: "blocked" });
+    }
     if (friendship.exists) return res.json({ status: "friends" });
     const requestData = request.data();
     if (!requestData) return res.json({ status: "none" });
@@ -199,11 +318,17 @@ app.post("/api/friends/request", requireFirebaseUser, async (req, res) => {
     }
 
     const refs = getFriendRefs(currentUserId, otherUserId);
+    const blockRefs = [
+      getBlockRef(currentUserId, otherUserId),
+      getBlockRef(otherUserId, currentUserId),
+    ];
     const status = await firebaseDb.runTransaction(async (transaction) => {
-      const [friendship, request] = await Promise.all([
+      const [friendship, request, ...blocks] = await Promise.all([
         transaction.get(refs.friendship),
         transaction.get(refs.request),
+        ...blockRefs.map((ref) => transaction.get(ref)),
       ]);
+      if (blocks.some((block) => block.exists)) return "blocked";
       if (friendship.exists) return "friends";
       const existing = request.data();
       if (existing) {
@@ -218,6 +343,11 @@ app.post("/api/friends/request", requireFirebaseUser, async (req, res) => {
       });
       return "outgoing";
     });
+    if (status === "blocked") {
+      return res.status(403).json({
+        error: "Block လုပ်ထားသော အကောင့်ထံ friend request မပို့နိုင်ပါ။",
+      });
+    }
     return res.json({ status });
   } catch (error) {
     console.error("Friend request creation failed:", error);
@@ -240,11 +370,17 @@ app.post("/api/friends/respond", requireFirebaseUser, async (req, res) => {
 
   try {
     const refs = getFriendRefs(currentUserId, otherUserId);
+    const blockRefs = [
+      getBlockRef(currentUserId, otherUserId),
+      getBlockRef(otherUserId, currentUserId),
+    ];
     const result = await firebaseDb.runTransaction(async (transaction) => {
-      const [request, friendship] = await Promise.all([
+      const [request, friendship, ...blocks] = await Promise.all([
         transaction.get(refs.request),
         transaction.get(refs.friendship),
+        ...blockRefs.map((ref) => transaction.get(ref)),
       ]);
+      if (blocks.some((block) => block.exists)) return "blocked";
       const requestData = request.data();
       if (!requestData) {
         return action === "accept" && friendship.exists
@@ -278,10 +414,360 @@ app.post("/api/friends/respond", requireFirebaseUser, async (req, res) => {
     if (result === "forbidden") {
       return res.status(403).json({ error: "ဤတောင်းဆိုမှုကို လုပ်ခွင့်မရှိပါ။" });
     }
+    if (result === "blocked") {
+      return res.status(403).json({ error: "Block လုပ်ထားသော အကောင့်ဖြစ်သည်။" });
+    }
     return res.json({ status: result });
   } catch (error) {
     console.error("Friend request response failed:", error);
     return res.status(500).json({ error: "Friend request ကို မလုပ်ဆောင်နိုင်ပါ။" });
+  }
+});
+
+app.post("/api/profile/media", requireFirebaseUser, async (req, res) => {
+  const uid = req.firebaseUser.uid;
+  const { field, publicUrl } = req.body || {};
+  const category = field === "photoUrl" ? "avatar" :
+    field === "bannerUrl" ? "banner" : null;
+  if (
+    !category ||
+    typeof publicUrl !== "string" ||
+    !publicUrl.startsWith("https://") ||
+    !publicUrl.includes(`/users/${uid}/${category}/`)
+  ) {
+    return res.status(400).json({ error: "Profile ပုံအချက်အလက် မမှန်ကန်ပါ။" });
+  }
+
+  try {
+    await Promise.all([
+      firebaseDb.collection("users").doc(uid).set({ [field]: publicUrl }, { merge: true }),
+      firebaseDb.collection("publicProfiles").doc(uid).set({ [field]: publicUrl }, { merge: true }),
+    ]);
+    return res.json({ status: "updated" });
+  } catch (error) {
+    console.error("Profile media update failed:", error);
+    return res.status(500).json({ error: "Profile ပုံ သိမ်းမရပါ။" });
+  }
+});
+
+app.post("/api/posts/:postId/delete", requireFirebaseUser, async (req, res) => {
+  const postId = req.params.postId;
+  if (!postId) {
+    return res.status(400).json({ error: "Post ID မမှန်ကန်ပါ။" });
+  }
+
+  try {
+    const postRef = firebaseDb.collection("announcements").doc(postId);
+    const postSnapshot = await postRef.get();
+    if (!postSnapshot.exists) {
+      return res.status(404).json({ error: "Post ကို မတွေ့ပါ။" });
+    }
+    if (postSnapshot.data()?.authorId !== req.firebaseUser.uid) {
+      return res.status(403).json({ error: "ဤ Post ကို ဖျက်ခွင့်မရှိပါ။" });
+    }
+
+    await firebaseDb.recursiveDelete(postRef);
+    return res.json({ status: "deleted" });
+  } catch (error) {
+    console.error("Post deletion failed:", error);
+    return res.status(500).json({ error: "Post ဖျက်မရပါ။" });
+  }
+});
+
+app.post("/api/chats/open", requireFirebaseUser, async (req, res) => {
+  const currentUid = req.firebaseUser.uid;
+  const otherUid = req.body?.otherUid;
+  if (
+    typeof otherUid !== "string" ||
+    otherUid.length === 0 ||
+    otherUid === currentUid
+  ) {
+    return res.status(400).json({ error: "Chat အကောင့်အချက်အလက် မမှန်ကန်ပါ။" });
+  }
+
+  try {
+    const [profile, blockState] = await Promise.all([
+      firebaseDb.collection("publicProfiles").doc(otherUid).get(),
+      getBlockState(currentUid, otherUid),
+    ]);
+    if (!profile.exists) {
+      return res.status(404).json({ error: "အကောင့်ကို မတွေ့ပါ။" });
+    }
+    if (blockState.blockedByMe || blockState.blockedMe) {
+      return res.status(403).json({ error: "Block လုပ်ထားသော အကောင့်နှင့် chat မလုပ်နိုင်ပါ။" });
+    }
+
+    const participantIds = [currentUid, otherUid].sort();
+    const source = `${participantIds[0].length}:${participantIds[0]}${participantIds[1].length}:${participantIds[1]}`;
+    const chatId = Buffer.from(source).toString("base64url");
+    const chatRef = firebaseDb.collection("chats").doc(chatId);
+    await firebaseDb.runTransaction(async (transaction) => {
+      const existing = await transaction.get(chatRef);
+      if (existing.exists) {
+        const participants = existing.data()?.participantIds;
+        if (
+          !Array.isArray(participants) ||
+          !participants.includes(currentUid) ||
+          !participants.includes(otherUid)
+        ) {
+          throw new Error("Chat participant စာရင်း မမှန်ကန်ပါ။");
+        }
+        return;
+      }
+      transaction.create(chatRef, {
+        participantIds,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+    });
+    return res.json({ chatId });
+  } catch (error) {
+    console.error("Chat open failed:", error);
+    return res.status(500).json({ error: "Chat ဖွင့်မရပါ။" });
+  }
+});
+
+app.post("/api/chats/group", requireFirebaseUser, async (req, res) => {
+  const currentUid = req.firebaseUser.uid;
+  const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+  const requestedMemberIds = req.body?.memberIds;
+  if (
+    name.length === 0 ||
+    name.length > 60 ||
+    !Array.isArray(requestedMemberIds) ||
+    requestedMemberIds.length === 0 ||
+    requestedMemberIds.length > 49 ||
+    requestedMemberIds.some((uid) =>
+      typeof uid !== "string" || uid.length === 0 || uid === currentUid
+    )
+  ) {
+    return res.status(400).json({ error: "Group အချက်အလက် မမှန်ကန်ပါ။" });
+  }
+
+  const memberIds = [...new Set(requestedMemberIds)];
+  if (memberIds.length !== requestedMemberIds.length) {
+    return res.status(400).json({ error: "Group အဖွဲ့ဝင် ထပ်နေပါသည်။" });
+  }
+
+  try {
+    const profiles = await Promise.all(
+      memberIds.map((uid) =>
+        firebaseDb.collection("publicProfiles").doc(uid).get()
+      ),
+    );
+    if (profiles.some((profile) => !profile.exists)) {
+      return res.status(404).json({ error: "အဖွဲ့ဝင်အကောင့်ကို မတွေ့ပါ။" });
+    }
+
+    const friendshipRefs = memberIds.map((uid) =>
+      getFriendRefs(currentUid, uid).friendship
+    );
+    const outgoingBlockRefs = memberIds.map((uid) =>
+      getBlockRef(currentUid, uid)
+    );
+    const incomingBlockRefs = memberIds.map((uid) =>
+      getBlockRef(uid, currentUid)
+    );
+    const chatRef = firebaseDb.collection("chats").doc();
+    const participants = [currentUid, ...memberIds].sort();
+    const result = await firebaseDb.runTransaction(async (transaction) => {
+      const refs = [
+        ...friendshipRefs,
+        ...outgoingBlockRefs,
+        ...incomingBlockRefs,
+      ];
+      const snapshots = await Promise.all(
+        refs.map((ref) => transaction.get(ref))
+      );
+      if (snapshots.slice(0, memberIds.length).some((snapshot, index) => {
+        const friendship = snapshot.data()?.memberIds;
+        return !snapshot.exists ||
+          !Array.isArray(friendship) ||
+          !friendship.includes(currentUid) ||
+          !friendship.includes(memberIds[index]);
+      })) {
+        return "not-friends";
+      }
+      if (snapshots.slice(memberIds.length).some((snapshot) => snapshot.exists)) {
+        return "blocked";
+      }
+      transaction.create(chatRef, {
+        type: "group",
+        groupName: name,
+        createdBy: currentUid,
+        participantIds: participants,
+        createdAt: FieldValue.serverTimestamp(),
+        lastMessage: "Group created",
+        lastSenderId: currentUid,
+        lastMessageAt: FieldValue.serverTimestamp(),
+      });
+      return "created";
+    });
+
+    if (result === "not-friends") {
+      return res.status(403).json({ error: "Group ထဲထည့်မည့်သူများသည် မိတ်ဆွေဖြစ်ရပါမည်။" });
+    }
+    if (result === "blocked") {
+      return res.status(403).json({ error: "Block လုပ်ထားသော အကောင့်ကို Group ထဲထည့်၍ မရပါ။" });
+    }
+    return res.json({ chatId: chatRef.id });
+  } catch (error) {
+    console.error("Group chat creation failed:", error);
+    return res.status(500).json({ error: "Group ဖွဲ့မရပါ။" });
+  }
+});
+
+app.get("/api/chats/:chatId/status", requireFirebaseUser, async (req, res) => {
+  try {
+    const chatSnapshot = await firebaseDb
+      .collection("chats")
+      .doc(req.params.chatId)
+      .get();
+    const chat = chatSnapshot.data();
+    const currentUid = req.firebaseUser.uid;
+    if (!chatSnapshot.exists || !chat?.participantIds?.includes(currentUid)) {
+      return res.status(403).json({ error: "ဤ chat ကို အသုံးပြုခွင့် မရှိပါ။" });
+    }
+    if (chat.type === "group") return res.json({ blocked: false });
+    const otherUid = chat.participantIds.find((uid) => uid !== currentUid);
+    if (!otherUid) {
+      return res.status(403).json({ error: "Chat participant မမှန်ကန်ပါ။" });
+    }
+    const blockState = await getBlockState(currentUid, otherUid);
+    return res.json({
+      blocked: blockState.blockedByMe || blockState.blockedMe,
+    });
+  } catch (error) {
+    console.error("Chat status load failed:", error);
+    return res.status(500).json({ error: "Chat အခြေအနေ ဖတ်မရပါ။" });
+  }
+});
+
+app.post("/api/chats/:chatId/messages", requireFirebaseUser, async (req, res) => {
+  const currentUid = req.firebaseUser.uid;
+  const { text, mediaUrl, mediaType, replyToId, replyToText } = req.body || {};
+  const cleanText = typeof text === "string" ? text.trim() : "";
+  const hasMedia = typeof mediaUrl === "string" && mediaUrl.length > 0;
+  if (
+    (cleanText.length === 0 && !hasMedia) ||
+    cleanText.length > 4000 ||
+    (hasMedia && !["image", "video", "audio"].includes(mediaType))
+  ) {
+    return res.status(400).json({ error: "မက်ဆေ့ချ် အချက်အလက် မမှန်ကန်ပါ။" });
+  }
+
+  try {
+    const chatRef = firebaseDb.collection("chats").doc(req.params.chatId);
+    const messageRef = chatRef.collection("messages").doc();
+    const senderProfile = await firebaseDb
+      .collection("publicProfiles")
+      .doc(currentUid)
+      .get();
+    const senderName = senderProfile.data()?.displayName || "BoAungDin user";
+    const lastMessage = hasMedia
+      ? mediaType === "image" ? "📷 ဓာတ်ပုံ" :
+        mediaType === "video" ? "🎥 ဗီဒီယို" : "🎤 အသံဖိုင်"
+      : cleanText;
+    const result = await firebaseDb.runTransaction(async (transaction) => {
+      const chatSnapshot = await transaction.get(chatRef);
+      const chat = chatSnapshot.data();
+      if (!chatSnapshot.exists || !chat?.participantIds?.includes(currentUid)) {
+        return "forbidden";
+      }
+      if (chat.type === "group" && chat.participantIds.length < 3) {
+        return "forbidden";
+      }
+      const otherUid = chat.participantIds.find((uid) => uid !== currentUid);
+      if (chat.type !== "group") {
+        if (chat.participantIds.length !== 2 || !otherUid) return "forbidden";
+        const [actualBlockByMe, actualBlockMe] = await Promise.all([
+          transaction.get(getBlockRef(currentUid, otherUid)),
+          transaction.get(getBlockRef(otherUid, currentUid)),
+        ]);
+        if (actualBlockByMe.exists || actualBlockMe.exists) return "blocked";
+      }
+
+      transaction.create(messageRef, {
+        senderId: currentUid,
+        senderName,
+        text: cleanText,
+        ...(hasMedia ? { mediaUrl, mediaType } : {}),
+        seen: false,
+        createdAt: FieldValue.serverTimestamp(),
+        ...(typeof replyToId === "string" ? { replyToId: replyToId.slice(0, 200) } : {}),
+        ...(typeof replyToText === "string" ? { replyToText: replyToText.slice(0, 500) } : {}),
+      });
+      transaction.update(chatRef, {
+        lastMessage,
+        lastSenderId: currentUid,
+        lastMessageAt: FieldValue.serverTimestamp(),
+      });
+      return "sent";
+    });
+    if (result === "forbidden") {
+      return res.status(403).json({ error: "ဤ chat ကို အသုံးပြုခွင့် မရှိပါ။" });
+    }
+    if (result === "blocked") {
+      return res.status(403).json({ error: "Block လုပ်ထားသော အကောင့်ထံ စာပို့၍ မရပါ။" });
+    }
+    return res.json({ status: "sent", messageId: messageRef.id });
+  } catch (error) {
+    console.error("Chat message send failed:", error);
+    return res.status(500).json({ error: "စာပို့မရပါ။" });
+  }
+});
+
+app.post("/api/chats/:chatId/seen", requireFirebaseUser, async (req, res) => {
+  const messageIds = req.body?.messageIds;
+  if (
+    !Array.isArray(messageIds) ||
+    messageIds.length === 0 ||
+    messageIds.length > 450 ||
+    messageIds.some((id) =>
+      typeof id !== "string" ||
+      id.length === 0 ||
+      id.length > 1500 ||
+      id.includes("/")
+    )
+  ) {
+    return res.status(400).json({ error: "စာဖတ်ပြီးကြောင်း အချက်အလက် မမှန်ကန်ပါ။" });
+  }
+
+  const uniqueMessageIds = [...new Set(messageIds)];
+  try {
+    const chatRef = firebaseDb.collection("chats").doc(req.params.chatId);
+    const chatSnapshot = await chatRef.get();
+    const chat = chatSnapshot.data();
+    const currentUid = req.firebaseUser.uid;
+    if (
+      !chatSnapshot.exists ||
+      !Array.isArray(chat?.participantIds) ||
+      !chat.participantIds.includes(currentUid)
+    ) {
+      return res.status(403).json({ error: "ဤ chat ကို အသုံးပြုခွင့် မရှိပါ။" });
+    }
+
+    const messageRefs = uniqueMessageIds.map((id) =>
+      chatRef.collection("messages").doc(id)
+    );
+    const messageSnapshots = await firebaseDb.getAll(...messageRefs);
+    const batch = firebaseDb.batch();
+    let updatedCount = 0;
+    for (const messageSnapshot of messageSnapshots) {
+      const message = messageSnapshot.data();
+      if (
+        messageSnapshot.exists &&
+        message?.senderId !== currentUid &&
+        message?.seen !== true
+      ) {
+        batch.update(messageSnapshot.ref, { seen: true });
+        updatedCount++;
+      }
+    }
+    if (updatedCount > 0) await batch.commit();
+    return res.json({ status: "seen", updatedCount });
+  } catch (error) {
+    console.error("Chat read receipt update failed:", error);
+    return res.status(500).json({ error: "Seen အခြေအနေ သိမ်းမရပါ။" });
   }
 });
 
@@ -312,6 +798,16 @@ app.post("/api/agora-token", requireFirebaseUser, async (req, res) => {
       !["ringing", "connecting", "connected"].includes(activeCall.status)
     ) {
       return res.status(403).json({ error: "ဤ call ကို ဝင်ခွင့်မရှိပါ။" });
+    }
+    const otherUid = chat.participantIds.find(
+      (participantId) => participantId !== req.firebaseUser.uid,
+    );
+    if (!otherUid) {
+      return res.status(403).json({ error: "ဤ call ကို ဝင်ခွင့်မရှိပါ။" });
+    }
+    const blockState = await getBlockState(req.firebaseUser.uid, otherUid);
+    if (blockState.blockedByMe || blockState.blockedMe) {
+      return res.status(403).json({ error: "Block လုပ်ထားသော အကောင့်နှင့် call မလုပ်နိုင်ပါ။" });
     }
 
     const channelName = activeCall.channelName;
