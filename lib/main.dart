@@ -1,15 +1,15 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:orbit_chat/chat_screen.dart';
-import 'package:video_player/video_player.dart'; // 👈 ဗီဒီယို အတွက် ထည့်ထားပါတယ်
+import 'package:http/http.dart' as http;
+import 'package:video_player/video_player.dart';
 import 'package:share_plus/share_plus.dart';
 
 import 'auth_page.dart';
@@ -19,6 +19,14 @@ import 'admin_post_page.dart';
 import 'profile_page.dart';
 import 'app_theme.dart';
 import 'app_language.dart';
+import 'block_service.dart';
+import 'friend_service.dart';
+import 'group_screen_page.dart';
+import 'backend_config.dart';
+
+// 🔴 ဈေးဆိုင်အတွက် လိုအပ်သော ဖိုင်များ (သင့် lib ထဲမှာ ဒီအမည်တွေနဲ့ ဖိုင်ရှိဖို့ လိုပါတယ်)
+import 'shop_screen_page.dart';
+import 'add_product_screen.dart';
 
 // Background မှာ Notification ဝင်လာရင် လုပ်ဆောင်ရန် Function
 @pragma('vm:entry-point')
@@ -140,20 +148,20 @@ class _BoAungDinAppState extends State<BoAungDinApp> {
           theme: ThemeData(
             brightness: Brightness.light,
             useMaterial3: true,
-            scaffoldBackgroundColor: const Color(0xFFF4F4F8),
+            scaffoldBackgroundColor: Colors.white,
             colorScheme: ColorScheme.fromSeed(
-              seedColor: appYellow,
+              seedColor: Colors.black,
               brightness: Brightness.light,
-            ),
+            ).copyWith(error: const Color(0xFF424242)),
           ),
           darkTheme: ThemeData(
             brightness: Brightness.dark,
             useMaterial3: true,
-            scaffoldBackgroundColor: const Color(0xFF0B0D17),
+            scaffoldBackgroundColor: Colors.black,
             colorScheme: ColorScheme.fromSeed(
-              seedColor: appYellow,
+              seedColor: Colors.white,
               brightness: Brightness.dark,
-            ),
+            ).copyWith(error: const Color(0xFFBDBDBD)),
           ),
           home: const AppEntry(),
         ),
@@ -289,8 +297,317 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
+  static const _postPageSize = 10;
+
   String _postKeyword = '';
-  bool _showPostButton = true;
+  late Future<Set<String>> _blockedPeersFuture;
+  final _feedScrollController = ScrollController();
+  final Map<String, QueryDocumentSnapshot<Map<String, dynamic>>> _feedPosts =
+      {};
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>?
+  _firstPageSubscription;
+  QueryDocumentSnapshot<Map<String, dynamic>>? _lastPostCursor;
+  bool _firstPageInitialized = false;
+  bool _loadingFirstPage = true;
+  bool _loadingMorePosts = false;
+  bool _hasMorePosts = true;
+  bool _hasLoadedAdditionalPage = false;
+  Object? _feedError;
+  Object? _loadMoreError;
+
+  @override
+  void initState() {
+    super.initState();
+    _blockedPeersFuture = _loadBlockedPeers();
+    _feedScrollController.addListener(_onFeedScroll);
+    _subscribeToFirstPage();
+  }
+
+  @override
+  void dispose() {
+    _feedScrollController
+      ..removeListener(_onFeedScroll)
+      ..dispose();
+    unawaited(_firstPageSubscription?.cancel() ?? Future<void>.value());
+    super.dispose();
+  }
+
+  void _subscribeToFirstPage() {
+    unawaited(_firstPageSubscription?.cancel() ?? Future<void>.value());
+    _firstPageSubscription = FirebaseFirestore.instance
+        .collection('announcements')
+        .orderBy('createdAt', descending: true)
+        .limit(_postPageSize)
+        .snapshots()
+        .listen(
+          (snapshot) {
+            if (!mounted) return;
+            final initializeCursor = !_firstPageInitialized;
+            setState(() {
+              for (final post in snapshot.docs) {
+                _feedPosts[post.id] = post;
+              }
+              _feedError = null;
+              if (initializeCursor) {
+                _firstPageInitialized = true;
+                _loadingFirstPage = false;
+              }
+              if (!_hasLoadedAdditionalPage) {
+                _lastPostCursor = snapshot.docs.isEmpty
+                    ? null
+                    : snapshot.docs.last;
+                _hasMorePosts = snapshot.docs.length == _postPageSize;
+              } else if (snapshot.docs.length == _postPageSize) {
+                _hasMorePosts = true;
+              }
+            });
+          },
+          onError: (Object error) {
+            if (!mounted) return;
+            setState(() {
+              if (_feedPosts.isEmpty) {
+                _feedError = error;
+                _loadingFirstPage = false;
+              } else {
+                _loadMoreError = error;
+              }
+            });
+          },
+        );
+  }
+
+  void _retryFirstPage() {
+    setState(() {
+      _feedError = null;
+      _loadMoreError = null;
+      if (_feedPosts.isEmpty) {
+        _firstPageInitialized = false;
+        _lastPostCursor = null;
+        _hasLoadedAdditionalPage = false;
+        _hasMorePosts = true;
+        _loadingFirstPage = true;
+      }
+    });
+    _subscribeToFirstPage();
+  }
+
+  void _onFeedScroll() {
+    _maybeLoadMorePosts();
+  }
+
+  void _maybeLoadMorePosts() {
+    if (!_feedScrollController.hasClients ||
+        _loadingFirstPage ||
+        _loadingMorePosts ||
+        _loadMoreError != null ||
+        !_hasMorePosts ||
+        _lastPostCursor == null) {
+      return;
+    }
+    if (_feedScrollController.position.extentAfter < 600) {
+      unawaited(_loadMorePosts());
+    }
+  }
+
+  Future<void> _loadMorePosts() async {
+    final cursor = _lastPostCursor;
+    if (_loadingMorePosts || !_hasMorePosts || cursor == null) return;
+
+    setState(() {
+      _loadingMorePosts = true;
+      _loadMoreError = null;
+    });
+    try {
+      final page = await FirebaseFirestore.instance
+          .collection('announcements')
+          .orderBy('createdAt', descending: true)
+          .startAfterDocument(cursor)
+          .limit(_postPageSize)
+          .get();
+      if (!mounted) return;
+      setState(() {
+        for (final post in page.docs) {
+          _feedPosts[post.id] = post;
+        }
+        if (page.docs.isEmpty) {
+          _hasMorePosts = false;
+        } else {
+          _hasLoadedAdditionalPage = true;
+          _lastPostCursor = page.docs.last;
+          _hasMorePosts = page.docs.length == _postPageSize;
+        }
+      });
+    } catch (error) {
+      if (mounted) setState(() => _loadMoreError = error);
+    } finally {
+      if (mounted) {
+        setState(() => _loadingMorePosts = false);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _maybeLoadMorePosts();
+        });
+      }
+    }
+  }
+
+  List<QueryDocumentSnapshot<Map<String, dynamic>>> _visiblePosts(
+    Set<String> blockedPeers,
+  ) {
+    final currentUid = FirebaseAuth.instance.currentUser?.uid;
+    final keyword = _postKeyword.toLowerCase();
+    final posts = _feedPosts.values.where((post) {
+      final data = post.data();
+      final authorId = (data['authorId'] ?? '').toString();
+      if (authorId.isNotEmpty &&
+          authorId != currentUid &&
+          blockedPeers.contains(authorId)) {
+        return false;
+      }
+      if (keyword.isEmpty) return true;
+      final title = (data['title'] ?? '').toString().toLowerCase();
+      final text = (data['text'] ?? '').toString().toLowerCase();
+      return title.contains(keyword) || text.contains(keyword);
+    }).toList();
+    posts.sort((first, second) {
+      final firstDate =
+          _postDateFromData(first.data()['createdAt']) ??
+          DateTime.fromMillisecondsSinceEpoch(0);
+      final secondDate =
+          _postDateFromData(second.data()['createdAt']) ??
+          DateTime.fromMillisecondsSinceEpoch(0);
+      return secondDate.compareTo(firstDate);
+    });
+    return posts;
+  }
+
+  Widget _buildPostsSliver(Set<String> blockedPeers) {
+    final theme = Theme.of(context);
+    if (_feedError != null && _feedPosts.isEmpty) {
+      return SliverFillRemaining(
+        hasScrollBody: false,
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                appText(
+                  context,
+                  'Could not load posts: $_feedError',
+                  'Post များ ဖတ်မရပါ: $_feedError',
+                ),
+                textAlign: TextAlign.center,
+                style: TextStyle(color: theme.colorScheme.onSurfaceVariant),
+              ),
+              TextButton(
+                onPressed: _retryFirstPage,
+                child: Text(appText(context, 'Retry', 'ပြန်စမ်းရန်')),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    if (_loadingFirstPage && _feedPosts.isEmpty) {
+      return const SliverFillRemaining(
+        hasScrollBody: false,
+        child: Center(child: CircularProgressIndicator(color: appYellow)),
+      );
+    }
+
+    final posts = _visiblePosts(blockedPeers);
+    if (posts.isEmpty) {
+      return SliverFillRemaining(
+        hasScrollBody: false,
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                appText(
+                  context,
+                  _hasMorePosts
+                      ? 'No matches on this page.'
+                      : 'No posts found.',
+                  _hasMorePosts
+                      ? 'ဒီစာမျက်နှာမှာ Post မတွေ့ပါ။'
+                      : 'Post မတွေ့ပါ။',
+                ),
+                style: TextStyle(color: theme.colorScheme.onSurfaceVariant),
+              ),
+              if (_loadMoreError != null)
+                TextButton(
+                  onPressed: _loadMorePosts,
+                  child: Text(appText(context, 'Retry', 'ပြန်စမ်းရန်')),
+                )
+              else if (_hasMorePosts)
+                TextButton(
+                  onPressed: _loadMorePosts,
+                  child: Text(
+                    appText(context, 'Search more posts', 'နောက်ထပ်ရှာရန်'),
+                  ),
+                ),
+              if (_loadingMorePosts)
+                const Padding(
+                  padding: EdgeInsets.all(12),
+                  child: CircularProgressIndicator(color: appYellow),
+                ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final insertMembers = posts.length > 1;
+    final hasFooter = _loadingMorePosts || _loadMoreError != null;
+    final itemCount =
+        posts.length + (insertMembers ? 1 : 0) + (hasFooter ? 1 : 0);
+    return SliverList(
+      delegate: SliverChildBuilderDelegate((context, index) {
+        if (insertMembers && index == 1) return const _MembersBetweenPosts();
+        final postIndex = insertMembers && index > 1 ? index - 1 : index;
+        if (postIndex < posts.length) {
+          final post = posts[postIndex];
+          final uid = FirebaseAuth.instance.currentUser?.uid;
+          return AnnouncementPostCard(
+            document: post,
+            canManage: uid != null && post.data()['authorId'] == uid,
+            onSignOut: widget.onSignOut,
+            onDeleted: () {
+              if (mounted) setState(() => _feedPosts.remove(post.id));
+            },
+          );
+        }
+        if (_loadMoreError != null) {
+          return Center(
+            child: TextButton(
+              onPressed: _loadMorePosts,
+              child: Text(
+                appText(
+                  context,
+                  'Load more failed · Retry',
+                  'မရပါ · ပြန်စမ်းရန်',
+                ),
+              ),
+            ),
+          );
+        }
+        return const Padding(
+          padding: EdgeInsets.all(20),
+          child: Center(child: CircularProgressIndicator(color: appYellow)),
+        );
+      }, childCount: itemCount),
+    );
+  }
+
+  Future<Set<String>> _loadBlockedPeers() async {
+    try {
+      return (await BlockService.load()).blockedPeers;
+    } catch (error) {
+      debugPrint(
+        'Block settings could not be loaded; posts remain visible: $error',
+      );
+      return const <String>{};
+    }
+  }
 
   Future<void> _openPostSearch() async {
     final controller = TextEditingController(text: _postKeyword);
@@ -304,35 +621,43 @@ class _HomePageState extends State<HomePage> {
             color: Theme.of(dialogContext).colorScheme.onSurface,
           ),
         ),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          style: TextStyle(
-            color: Theme.of(dialogContext).colorScheme.onSurface,
-          ),
-          decoration: InputDecoration(
-            hintText: appText(
-              context,
-              'Enter a keyword',
-              'Post Keyword ရိုက်ပါ',
+        content: Row(
+          children: [
+            Expanded(
+              child: TextField(
+                controller: controller,
+                autofocus: true,
+                style: TextStyle(
+                  color: Theme.of(dialogContext).colorScheme.onSurface,
+                ),
+                decoration: InputDecoration(
+                  hintText: appText(
+                    context,
+                    'Enter a keyword',
+                    'Post Keyword ရိုက်ပါ',
+                  ),
+                  hintStyle: TextStyle(
+                    color: Theme.of(
+                      dialogContext,
+                    ).colorScheme.onSurface.withValues(alpha: 0.55),
+                  ),
+                ),
+                onSubmitted: (value) =>
+                    Navigator.pop(dialogContext, value.trim()),
+              ),
             ),
-            hintStyle: TextStyle(
-              color: Theme.of(
-                dialogContext,
-              ).colorScheme.onSurface.withValues(alpha: 0.55),
+            const SizedBox(width: 8),
+            FilledButton(
+              onPressed: () =>
+                  Navigator.pop(dialogContext, controller.text.trim()),
+              child: Text(appText(context, 'Search', 'ရှာပါ')),
             ),
-          ),
-          onSubmitted: (value) => Navigator.pop(dialogContext, value.trim()),
+          ],
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, ''),
             child: Text(appText(context, 'Clear', 'ရှင်းမည်')),
-          ),
-          FilledButton(
-            onPressed: () =>
-                Navigator.pop(dialogContext, controller.text.trim()),
-            child: Text(appText(context, 'Search', 'ရှာမည်')),
           ),
         ],
       ),
@@ -359,7 +684,11 @@ class _HomePageState extends State<HomePage> {
         ),
       ),
     ).then((_) {
-      if (mounted) setState(() {});
+      if (mounted) {
+        setState(() {
+          _blockedPeersFuture = _loadBlockedPeers();
+        });
+      }
     });
   }
 
@@ -367,6 +696,27 @@ class _HomePageState extends State<HomePage> {
     Navigator.of(
       context,
     ).push(MaterialPageRoute<void>(builder: (_) => const DmInboxPage()));
+  }
+
+  void _openFriends() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => const _MemberDirectoryPage()),
+    );
+  }
+
+  void _openGroups() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => const CommunityGroupScreenPage()),
+    );
+  }
+
+  // 🔴 ဈေးဆိုင်စာမျက်နှာကို ဖွင့်ရန် Function အသစ်
+  void _openShop() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const ShopScreenPage(),
+      ),
+    );
   }
 
   void _openNotifications() {
@@ -403,78 +753,214 @@ class _HomePageState extends State<HomePage> {
     ).push(MaterialPageRoute<void>(builder: (_) => const AdminPostPage()));
   }
 
-  Widget _buildMyAvatar() {
+  Widget _buildNavigationIcon({
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback onPressed,
+  }) {
+    return IconButton(
+      onPressed: onPressed,
+      tooltip: tooltip,
+      icon: Icon(icon, size: 23),
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints(minWidth: 40, minHeight: 48),
+      color: Theme.of(context).colorScheme.onSurfaceVariant,
+    );
+  }
+
+  Widget _buildInboxNavigationIcon() {
+    final uid = FirebaseAuth.instance.currentUser!.uid;
+    return StreamBuilder<QuerySnapshot>(
+      stream: FirebaseFirestore.instance
+          .collection('chats')
+          .where('participantIds', arrayContains: uid)
+          .snapshots(),
+      builder: (context, snapshot) {
+        var unreadCount = 0;
+        for (final doc in snapshot.data?.docs ?? []) {
+          final data = doc.data() as Map<String, dynamic>;
+          if (data['lastSenderId'] != null && data['lastSenderId'] != uid) {
+            unreadCount++;
+          }
+        }
+        return _buildBadgedNavigationIcon(
+          icon: Icons.forum_outlined,
+          tooltip: appText(context, 'Inbox', 'စာပုံး'),
+          onPressed: _openDirectMessages,
+          badge: unreadCount == 0 ? null : '$unreadCount',
+        );
+      },
+    );
+  }
+
+  Widget _buildProfileNavigationIcon() {
     final user = FirebaseAuth.instance.currentUser;
-    if (user == null) return const CircleAvatar(radius: 22, child: Text('S'));
+    if (user == null) {
+      return _buildNavigationIcon(
+        icon: Icons.person_outline,
+        tooltip: appText(context, 'Profile', 'ပရိုဖိုင်'),
+        onPressed: () {},
+      );
+    }
 
     return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
       stream: FirebaseFirestore.instance
-          .collection('users')
+          .collection('publicProfiles')
           .doc(user.uid)
           .snapshots(),
       builder: (context, snapshot) {
-        final data = snapshot.data?.data() ?? <String, dynamic>{};
-        final photoUrl = (data['photoUrl'] as String?) ?? user.photoURL;
-        final name =
-            (data['displayName'] as String?) ?? user.displayName ?? 'S';
-        final initial = name.trim().isEmpty
-            ? 'S'
-            : String.fromCharCode(name.trim().runes.first).toUpperCase();
-        return CircleAvatar(
-          radius: 17,
-          backgroundColor: const Color(0xFF29342D),
-          backgroundImage: photoUrl == null || photoUrl.isEmpty
-              ? null
-              : NetworkImage(photoUrl),
-          child: photoUrl == null || photoUrl.isEmpty
-              ? Text(
-                  initial,
-                  style: const TextStyle(
-                    color: appYellow,
-                    fontWeight: FontWeight.bold,
-                  ),
-                )
-              : null,
+        final photoUrl = (snapshot.data?.data()?['photoUrl'] ?? '').toString();
+        return IconButton(
+          onPressed: () => _openProfile(user.uid),
+          tooltip: appText(context, 'Profile', 'ပရိုဖိုင်'),
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints(minWidth: 40, minHeight: 48),
+          icon: CircleAvatar(
+            radius: 15,
+            backgroundColor: Theme.of(context).colorScheme.surfaceContainerHigh,
+            backgroundImage: photoUrl.isEmpty ? null : NetworkImage(photoUrl),
+            child: photoUrl.isEmpty
+                ? Icon(
+                    Icons.person_outline,
+                    size: 19,
+                    color: Theme.of(context).colorScheme.onSurface,
+                  )
+                : null,
+          ),
         );
       },
+    );
+  }
+
+  Widget _buildNotificationNavigationIcon() {
+    final uid = FirebaseAuth.instance.currentUser!.uid;
+    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+      stream: FirebaseFirestore.instance
+          .collection('userNotifications')
+          .doc(uid)
+          .collection('items')
+          .where('read', isEqualTo: false)
+          .snapshots(),
+      builder: (context, snapshot) {
+        final unreadCount = snapshot.data?.docs.length ?? 0;
+        return _buildBadgedNavigationIcon(
+          icon: Icons.notifications_none,
+          tooltip: appText(context, 'Notifications', 'အသိပေးချက်များ'),
+          onPressed: _openNotifications,
+          badge: unreadCount == 0
+              ? null
+              : unreadCount > 99
+              ? '99+'
+              : '$unreadCount',
+        );
+      },
+    );
+  }
+
+  Widget _buildBadgedNavigationIcon({
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback onPressed,
+    required String? badge,
+  }) {
+    return Stack(
+      clipBehavior: Clip.none,
+      alignment: Alignment.center,
+      children: [
+        _buildNavigationIcon(
+          icon: icon,
+          tooltip: tooltip,
+          onPressed: onPressed,
+        ),
+        if (badge != null)
+          Positioned(
+            top: 3,
+            right: 3,
+            child: Container(
+              constraints: const BoxConstraints(minWidth: 16, minHeight: 16),
+              padding: const EdgeInsets.symmetric(horizontal: 3),
+              decoration: const BoxDecoration(
+                color: appRed,
+                shape: BoxShape.circle,
+              ),
+              alignment: Alignment.center,
+              child: Text(
+                badge,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 9,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: SafeArea(
-        child: NotificationListener<UserScrollNotification>(
-          onNotification: (notification) {
-            if (notification.depth != 0 ||
-                notification.direction == ScrollDirection.idle) {
-              return false;
-            }
-            final showButton =
-                notification.direction == ScrollDirection.forward;
-            if (_showPostButton != showButton) {
-              setState(() => _showPostButton = showButton);
-            }
-            return false;
-          },
-          child: _buildChatsPage(),
-        ),
-      ),
-      floatingActionButton: IgnorePointer(
-        ignoring: !_showPostButton,
-        child: AnimatedSlide(
-          offset: _showPostButton ? Offset.zero : const Offset(0, 1.5),
-          duration: const Duration(milliseconds: 180),
-          child: AnimatedOpacity(
-            opacity: _showPostButton ? 1 : 0,
-            duration: const Duration(milliseconds: 180),
-            child: FloatingActionButton.small(
-              onPressed: _openPostComposer,
-              backgroundColor: appYellow,
-              foregroundColor: Colors.black,
-              tooltip: 'Post တင်ရန်',
-              child: const Icon(Icons.add),
+      body: SafeArea(child: _buildChatsPage()),
+      bottomNavigationBar: SafeArea(
+        top: false,
+        child: Container(
+          height: 64,
+          decoration: BoxDecoration(
+            color: Theme.of(context).scaffoldBackgroundColor,
+            border: Border(
+              top: BorderSide(
+                color: Theme.of(context).colorScheme.outlineVariant,
+                width: 0.6,
+              ),
             ),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: _buildNavigationIcon(
+                  icon: Icons.storefront_outlined,
+                  tooltip: appText(context, 'Shop', 'ဈေးဝယ်ရန်'),
+                  onPressed: _openShop,
+                ),
+              ),
+              Expanded(
+                child: _buildNavigationIcon(
+                  icon: Icons.people_outline,
+                  tooltip: appText(context, 'Friends', 'မိတ်ဆွေများ'),
+                  onPressed: _openFriends,
+                ),
+              ),
+              Expanded(
+                child: _buildNavigationIcon(
+                  icon: Icons.groups_outlined,
+                  tooltip: appText(context, 'Groups', 'Group များ'),
+                  onPressed: _openGroups,
+                ),
+              ),
+              Expanded(
+                child: Center(
+                  child: IconButton.filled(
+                    onPressed: _openPostComposer,
+                    tooltip: appText(context, 'Create post', 'Post တင်ရန်'),
+                    style: IconButton.styleFrom(
+                      backgroundColor: appYellow,
+                      foregroundColor: Colors.black,
+                      minimumSize: const Size(48, 48),
+                      maximumSize: const Size(48, 48),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                    ),
+                    icon: const Icon(Icons.add_box_outlined, size: 25),
+                  ),
+                ),
+              ),
+              Expanded(child: _buildNotificationNavigationIcon()),
+              Expanded(child: _buildInboxNavigationIcon()),
+              Expanded(child: _buildProfileNavigationIcon()),
+            ],
           ),
         ),
       ),
@@ -482,290 +968,126 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _buildChatsPage() {
-    final currentUid = FirebaseAuth.instance.currentUser!.uid;
     final colorScheme = Theme.of(context).colorScheme;
 
     return CustomScrollView(
+      controller: _feedScrollController,
       slivers: [
         SliverAppBar(
-          pinned: true,
-          floating: false,
+          pinned: false,
+          floating: true,
+          snap: true,
           elevation: 0,
-          backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+          backgroundColor: Colors.transparent,
+          forceMaterialTransparency: true,
+          scrolledUnderElevation: 0,
+          shadowColor: Colors.transparent,
           surfaceTintColor: Colors.transparent,
-          toolbarHeight: 68,
+          toolbarHeight: 56,
           automaticallyImplyLeading: false,
-          titleSpacing: 20,
+          titleSpacing: 12,
           title: Row(
             children: [
-              IconButton.filledTonal(
+              Expanded(
+                child: Text.rich(
+                  TextSpan(
+                    style: TextStyle(
+                      fontSize: 21,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: 0.15,
+                      shadows: [
+                        Shadow(
+                          color: colorScheme.shadow.withValues(alpha: 0.75),
+                          offset: const Offset(1.5, 2),
+                          blurRadius: 1.5,
+                        ),
+                        Shadow(
+                          color: Colors.white.withValues(alpha: 0.55),
+                          offset: const Offset(-0.8, -0.8),
+                          blurRadius: 0.8,
+                        ),
+                      ],
+                    ),
+                    children: const [
+                      TextSpan(
+                        text: 'Bo',
+                        style: TextStyle(color: appYellow),
+                      ),
+                      TextSpan(
+                        text: 'Aung',
+                        style: TextStyle(color: appGreen),
+                      ),
+                      TextSpan(
+                        text: 'Din',
+                        style: TextStyle(color: appRed),
+                      ),
+                    ],
+                  ),
+                  maxLines: 1,
+                  softWrap: false,
+                ),
+              ),
+              IconButton(
                 onPressed: _openPostSearch,
                 tooltip: appText(context, 'Search posts', 'Post ရှာရန်'),
-                icon: const Icon(Icons.search, size: 20),
+                icon: const Icon(Icons.search, size: 24),
+                color: colorScheme.onSurface,
                 style: IconButton.styleFrom(
-                  backgroundColor: colorScheme.surfaceContainerHighest,
+                  backgroundColor: Colors.transparent,
                   foregroundColor: colorScheme.onSurface,
-                  minimumSize: const Size(40, 40),
-                  padding: const EdgeInsets.all(8),
+                  overlayColor: colorScheme.onSurface.withValues(alpha: 0.08),
                 ),
-              ),
-              const Spacer(),
-              const Text.rich(
-                TextSpan(
-                  children: [
-                    TextSpan(
-                      text: 'Bo',
-                      style: TextStyle(
-                        color: appYellow,
-                        fontSize: 17,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: 0.5,
-                      ),
-                    ),
-                    TextSpan(
-                      text: 'Aung',
-                      style: TextStyle(
-                        color: appGreen,
-                        fontSize: 17,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: 0.5,
-                      ),
-                    ),
-                    TextSpan(
-                      text: 'Din',
-                      style: TextStyle(
-                        color: appRed,
-                        fontSize: 17,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: 0.5,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const Spacer(),
-              StreamBuilder<QuerySnapshot>(
-                stream: FirebaseFirestore.instance
-                    .collection('chats')
-                    .where('participantIds', arrayContains: currentUid)
-                    .snapshots(),
-                builder: (context, snapshot) {
-                  int unreadCount = 0;
-                  if (snapshot.hasData) {
-                    for (final doc in snapshot.data!.docs) {
-                      final data = doc.data() as Map<String, dynamic>;
-                      if (data['lastSenderId'] != null &&
-                          data['lastSenderId'] != currentUid) {
-                        unreadCount++;
-                      }
-                    }
-                  }
-
-                  return Stack(
-                    clipBehavior: Clip.none,
-                    children: [
-                      IconButton.filledTonal(
-                        tooltip: 'Chat',
-                        onPressed: _openDirectMessages,
-                        icon: const Icon(Icons.forum_outlined, size: 20),
-                        style: IconButton.styleFrom(
-                          backgroundColor: colorScheme.surfaceContainerHighest,
-                          foregroundColor: colorScheme.onSurface,
-                          minimumSize: const Size(40, 40),
-                          padding: const EdgeInsets.all(8),
-                        ),
-                      ),
-                      if (unreadCount > 0)
-                        Positioned(
-                          right: 0,
-                          top: 0,
-                          child: Container(
-                            padding: const EdgeInsets.all(4),
-                            decoration: const BoxDecoration(
-                              color: appRed,
-                              shape: BoxShape.circle,
-                            ),
-                            constraints: const BoxConstraints(
-                              minWidth: 18,
-                              minHeight: 18,
-                            ),
-                            child: Text(
-                              '$unreadCount',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 10,
-                                fontWeight: FontWeight.bold,
-                              ),
-                              textAlign: TextAlign.center,
-                            ),
-                          ),
-                        ),
-                    ],
-                  );
-                },
-              ),
-              const SizedBox(width: 4),
-              StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-                stream: FirebaseFirestore.instance
-                    .collection('userNotifications')
-                    .doc(currentUid)
-                    .collection('items')
-                    .where('read', isEqualTo: false)
-                    .snapshots(),
-                builder: (context, snapshot) {
-                  final unreadCount = snapshot.data?.docs.length ?? 0;
-                  return Stack(
-                    clipBehavior: Clip.none,
-                    children: [
-                      IconButton.filledTonal(
-                        tooltip: 'Notifications',
-                        onPressed: _openNotifications,
-                        icon: const Icon(Icons.notifications_none, size: 20),
-                        style: IconButton.styleFrom(
-                          backgroundColor: colorScheme.surfaceContainerHighest,
-                          foregroundColor: colorScheme.onSurface,
-                          minimumSize: const Size(40, 40),
-                          padding: const EdgeInsets.all(8),
-                        ),
-                      ),
-                      if (unreadCount > 0)
-                        Positioned(
-                          right: 0,
-                          top: 0,
-                          child: Container(
-                            padding: const EdgeInsets.all(4),
-                            constraints: const BoxConstraints(
-                              minWidth: 18,
-                              minHeight: 18,
-                            ),
-                            decoration: const BoxDecoration(
-                              color: appRed,
-                              shape: BoxShape.circle,
-                            ),
-                            child: Text(
-                              unreadCount > 99 ? '99+' : '$unreadCount',
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 10,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  );
-                },
-              ),
-              const SizedBox(width: 4),
-              GestureDetector(
-                onTap: () {
-                  final user = FirebaseAuth.instance.currentUser;
-                  if (user != null) _openProfile(user.uid);
-                },
-                child: _buildMyAvatar(),
               ),
             ],
           ),
         ),
 
-        SliverToBoxAdapter(
-          child: StreamBuilder<QuerySnapshot>(
-            stream: FirebaseFirestore.instance
-                .collection('announcements')
-                .orderBy('createdAt', descending: true)
-                .snapshots(),
-            builder: (context, snapshot) {
-              if (snapshot.hasError) {
-                return Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(20),
-                    child: Text(
-                      appText(
-                        context,
-                        'Could not load posts.',
-                        'Post များကို ဖတ်မရပါ။',
-                      ),
-                      style: TextStyle(
-                        color: Theme.of(
+        FutureBuilder<Set<String>>(
+          future: _blockedPeersFuture,
+          builder: (context, snapshot) {
+            if (snapshot.hasError) {
+              return SliverFillRemaining(
+                hasScrollBody: false,
+                child: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        appText(
                           context,
-                        ).colorScheme.onSurface.withValues(alpha: 0.6),
+                          'Could not load block settings.',
+                          'Block စာရင်းကို ဖတ်မရပါ။',
+                        ),
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
                       ),
-                    ),
-                  ),
-                );
-              }
-              if (snapshot.connectionState == ConnectionState.waiting &&
-                  !snapshot.hasData) {
-                return const Center(
-                  child: Padding(
-                    padding: EdgeInsets.all(20),
-                    child: CircularProgressIndicator(color: appYellow),
-                  ),
-                );
-              }
-
-              final allAnnouncements = snapshot.data?.docs ?? [];
-              final keyword = _postKeyword.toLowerCase();
-              final announcements = keyword.isEmpty
-                  ? allAnnouncements
-                  : allAnnouncements.where((doc) {
-                      try {
-                        final data = doc.data();
-                        if (data is! Map<String, dynamic>) return false;
-                        final text = (data['text'] ?? '')
-                            .toString()
-                            .toLowerCase();
-                        return text.contains(keyword);
-                      } catch (_) {
-                        return false;
-                      }
-                    }).toList();
-
-              if (announcements.isEmpty) {
-                return Center(
-                  child: Text(
-                    appText(context, 'No posts found.', 'Post မတွေ့ပါ။'),
-                    style: TextStyle(
-                      color: Theme.of(
-                        context,
-                      ).colorScheme.onSurface.withValues(alpha: 0.6),
-                    ),
-                  ),
-                );
-              }
-
-              return Padding(
-                padding: EdgeInsets.zero,
-                child: Column(
-                  children: [
-                    for (
-                      var index = 0;
-                      index < announcements.length;
-                      index++
-                    ) ...[
-                      Builder(
-                        builder: (context) {
-                          final doc = announcements[index];
-                          final uid = FirebaseAuth.instance.currentUser?.uid;
-                          final data = doc.data() as Map<String, dynamic>;
-                          final canManage =
-                              uid != null && data['authorId'] == uid;
-                          return AnnouncementPostCard(
-                            document: doc,
-                            canManage: canManage,
-                            onSignOut: widget.onSignOut,
+                      TextButton(
+                        onPressed: () {
+                          setState(
+                            () => _blockedPeersFuture = _loadBlockedPeers(),
                           );
                         },
+                        child: Text(appText(context, 'Retry', 'ပြန်စမ်းရန်')),
                       ),
-                      if (index == 0 && announcements.length > 1)
-                        const _MembersBetweenPosts(),
                     ],
-                  ],
+                  ),
                 ),
               );
-            },
-          ),
+            }
+            if (!snapshot.hasData) {
+              return const SliverFillRemaining(
+                hasScrollBody: false,
+                child: Center(
+                  child: CircularProgressIndicator(color: appYellow),
+                ),
+              );
+            }
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) _maybeLoadMorePosts();
+            });
+            return _buildPostsSliver(snapshot.data!);
+          },
         ),
       ],
     );
@@ -903,8 +1225,151 @@ class _MembersBetweenPosts extends StatelessWidget {
   }
 }
 
-class _MemberDirectoryPage extends StatelessWidget {
+class _MemberDirectoryPage extends StatefulWidget {
   const _MemberDirectoryPage();
+
+  @override
+  State<_MemberDirectoryPage> createState() => _MemberDirectoryPageState();
+}
+
+class _MemberDirectoryPageState extends State<_MemberDirectoryPage> {
+  final _searchController = TextEditingController();
+  final Map<String, Future<FriendStatus>> _friendStatusFutures = {};
+  final Set<String> _friendActionsInProgress = {};
+  String _searchQuery = '';
+  bool _searching = false;
+
+  Future<void> _performFriendAction(String userId, FriendStatus status) async {
+    if (_friendActionsInProgress.contains(userId)) return;
+    setState(() => _friendActionsInProgress.add(userId));
+    try {
+      switch (status) {
+        case FriendStatus.none:
+          await FriendService.sendRequest(userId);
+          _friendStatusFutures[userId] = Future.value(FriendStatus.outgoing);
+          break;
+        case FriendStatus.incoming:
+          await FriendService.respond(userId: userId, action: 'accept');
+          _friendStatusFutures[userId] = Future.value(FriendStatus.friends);
+          break;
+        case FriendStatus.outgoing:
+        case FriendStatus.friends:
+        case FriendStatus.blocked:
+          return;
+      }
+      if (mounted) setState(() {});
+    } catch (error) {
+      _friendStatusFutures.remove(userId);
+      if (mounted) {
+        setState(() {});
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                appText(
+                  context,
+                  'Friend request failed: $error',
+                  'မိတ်ဆွေတောင်းဆိုမှု မအောင်မြင်ပါ။ $error',
+                ),
+              ),
+            ),
+          );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _friendActionsInProgress.remove(userId));
+      }
+    }
+  }
+
+  Widget _friendAction(String userId) {
+    final future = _friendStatusFutures.putIfAbsent(
+      userId,
+      () => FriendService.getStatus(userId),
+    );
+    return FutureBuilder<FriendStatus>(
+      future: future,
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return IconButton(
+            tooltip: appText(
+              context,
+              'Retry friend status',
+              'မိတ်ဆွေအခြေအနေ ပြန်စမ်းရန်',
+            ),
+            onPressed: () =>
+                setState(() => _friendStatusFutures.remove(userId)),
+            icon: const Icon(Icons.refresh),
+          );
+        }
+        final status = snapshot.data;
+        if (status == null) {
+          return const SizedBox(
+            width: 36,
+            height: 36,
+            child: Padding(
+              padding: EdgeInsets.all(9),
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+          );
+        }
+
+        final busy = _friendActionsInProgress.contains(userId);
+        final (label, icon, enabled) = switch (status) {
+          FriendStatus.none => (
+            appText(context, 'Add friend', 'မိတ်ဆွေဖွဲ့ရန်'),
+            Icons.person_add_alt_1,
+            true,
+          ),
+          FriendStatus.incoming => (
+            appText(context, 'Accept', 'လက်ခံရန်'),
+            Icons.person_add_alt,
+            true,
+          ),
+          FriendStatus.outgoing => (
+            appText(context, 'Requested', 'တောင်းဆိုထားသည်'),
+            Icons.hourglass_top,
+            false,
+          ),
+          FriendStatus.friends => (
+            appText(context, 'Friends', 'မိတ်ဆွေဖြစ်ပြီး'),
+            Icons.check,
+            false,
+          ),
+          FriendStatus.blocked => (
+            appText(context, 'Unavailable', 'အသုံးမပြုနိုင်ပါ'),
+            Icons.block,
+            false,
+          ),
+        };
+        return OutlinedButton.icon(
+          onPressed: enabled && !busy
+              ? () => _performFriendAction(userId, status)
+              : null,
+          icon: busy
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Icon(icon, size: 17),
+          label: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+          style: OutlinedButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
+        );
+      },
+    );
+  }
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -914,13 +1379,46 @@ class _MemberDirectoryPage extends StatelessWidget {
         .snapshots();
     return Scaffold(
       appBar: AppBar(
-        title: Text(
-          appText(
-            context,
-            'BoAungDin members',
-            'BoAungDin အကောင့်ဖွင့်ထားသူများ',
+        title: _searching
+            ? TextField(
+                controller: _searchController,
+                autofocus: true,
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.onSurface,
+                ),
+                decoration: InputDecoration(
+                  hintText: appText(
+                    context,
+                    'Search members',
+                    'မိတ်ဆွေများကို ရှာပါ',
+                  ),
+                  border: InputBorder.none,
+                ),
+                onChanged: (value) =>
+                    setState(() => _searchQuery = value.trim().toLowerCase()),
+              )
+            : Text(
+                appText(
+                  context,
+                  'BoAungDin members',
+                  'BoAungDin အကောင့်ဖွင့်ထားသူများ',
+                ),
+              ),
+        actions: [
+          IconButton(
+            tooltip: _searching
+                ? appText(context, 'Close search', 'ရှာဖွေမှု ပိတ်ရန်')
+                : appText(context, 'Search members', 'မိတ်ဆွေများကို ရှာရန်'),
+            onPressed: () {
+              setState(() {
+                _searching = !_searching;
+                _searchQuery = '';
+                _searchController.clear();
+              });
+            },
+            icon: Icon(_searching ? Icons.close : Icons.search),
           ),
-        ),
+        ],
       ),
       body: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
         stream: profiles,
@@ -939,13 +1437,34 @@ class _MemberDirectoryPage extends StatelessWidget {
           if (!snapshot.hasData) {
             return const Center(child: CircularProgressIndicator());
           }
+          final query = _searchQuery;
+          final profiles = snapshot.data!.docs.where((doc) {
+            if (query.isEmpty) return true;
+            final profile = doc.data();
+            final name = (profile['displayName'] ?? '')
+                .toString()
+                .toLowerCase();
+            final username = (profile['username'] ?? '')
+                .toString()
+                .toLowerCase();
+            return name.contains(query) || username.contains(query);
+          }).toList();
+          if (profiles.isEmpty) {
+            return Center(
+              child: Text(
+                appText(context, 'No members found.', 'မိတ်ဆွေ မတွေ့ပါ။'),
+              ),
+            );
+          }
           return ListView.builder(
-            itemCount: snapshot.data!.docs.length,
+            itemCount: profiles.length,
             itemBuilder: (context, index) {
-              final doc = snapshot.data!.docs[index];
+              final doc = profiles[index];
               final profile = doc.data();
+              final userId = (profile['uid'] ?? doc.id).toString();
               final name = (profile['displayName'] ?? 'BoAungDin').toString();
               final photo = (profile['photoUrl'] ?? '').toString();
+              final isSelf = userId == FirebaseAuth.instance.currentUser?.uid;
               return ListTile(
                 leading: CircleAvatar(
                   backgroundImage: photo.isEmpty ? null : NetworkImage(photo),
@@ -961,10 +1480,11 @@ class _MemberDirectoryPage extends StatelessWidget {
                 subtitle: profile['username'] == null
                     ? null
                     : Text('@${profile['username']}'),
+                trailing: isSelf ? null : _friendAction(userId),
                 onTap: () => Navigator.of(context).push(
                   MaterialPageRoute<void>(
                     builder: (_) => ProfilePage(
-                      userId: (profile['uid'] ?? doc.id).toString(),
+                      userId: userId,
                       postBuilder: (post, canManage) => AnnouncementPostCard(
                         document: post,
                         canManage: canManage,
@@ -1006,6 +1526,8 @@ class _AnnouncementCommentsSheetState
     extends State<_AnnouncementCommentsSheet> {
   final _controller = TextEditingController();
   bool _sending = false;
+  String? _replyingToCommentId;
+  String? _replyingToName;
 
   @override
   void dispose() {
@@ -1016,7 +1538,21 @@ class _AnnouncementCommentsSheetState
   Future<void> _sendComment() async {
     final text = _controller.text.trim();
     final user = FirebaseAuth.instance.currentUser;
-    if (text.isEmpty || user == null || _sending) return;
+    if (text.isEmpty || _sending) return;
+    if (user == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            appText(
+              context,
+              'Sign in to comment.',
+              'Comment ရေးရန် အကောင့်ဝင်ပါ။',
+            ),
+          ),
+        ),
+      );
+      return;
+    }
 
     final messenger = ScaffoldMessenger.maybeOf(context);
     setState(() => _sending = true);
@@ -1031,14 +1567,33 @@ class _AnnouncementCommentsSheetState
           user.displayName ??
           'BoAungDin User';
 
-      await widget.postRef.collection('comments').add({
-        'text': text,
-        'uid': user.uid,
-        'authorName': name,
-        'createdAt': FieldValue.serverTimestamp(),
-      });
-      await widget.postRef.update({'commentCount': FieldValue.increment(1)});
+      if (_replyingToCommentId != null) {
+        final commentRef = widget.postRef
+            .collection('comments')
+            .doc(_replyingToCommentId);
+        await commentRef.collection('replies').add({
+          'text': text,
+          'uid': user.uid,
+          'authorName': name,
+          'createdAt': FieldValue.serverTimestamp(),
+        });
+        await commentRef.update({'replyCount': FieldValue.increment(1)});
+      } else {
+        await widget.postRef.collection('comments').add({
+          'text': text,
+          'uid': user.uid,
+          'authorName': name,
+          'createdAt': FieldValue.serverTimestamp(),
+        });
+        await widget.postRef.update({'commentCount': FieldValue.increment(1)});
+      }
       if (mounted) _controller.clear();
+      if (mounted) {
+        setState(() {
+          _replyingToCommentId = null;
+          _replyingToName = null;
+        });
+      }
       await _createPostNotification(
         messenger: messenger,
         recipientId: widget.postAuthorId,
@@ -1046,285 +1601,675 @@ class _AnnouncementCommentsSheetState
         postText: widget.postText,
         action: 'comment',
       );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              appText(
+                context,
+                'Could not post comment: $error',
+                'Comment ပို့မရပါ: $error',
+              ),
+            ),
+          ),
+        );
+      }
     } finally {
       if (mounted) setState(() => _sending = false);
     }
   }
 
+  void _startReply(String commentId, String name) {
+    setState(() {
+      _replyingToCommentId = commentId;
+      _replyingToName = name;
+    });
+  }
+
+  Future<void> _toggleCommentLike(
+    DocumentReference<Map<String, dynamic>> commentRef,
+  ) async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
+    final reactionRef = commentRef.collection('reactions').doc(uid);
+
+    await FirebaseFirestore.instance.runTransaction((transaction) async {
+      final commentSnapshot = await transaction.get(commentRef);
+      final reactionSnapshot = await transaction.get(reactionRef);
+      if (!commentSnapshot.exists) return;
+
+      final data = commentSnapshot.data() ?? {};
+      final likedBy = <String>{
+        ...((data['likedBy'] as List<dynamic>? ?? const [])
+            .whereType<String>()),
+      };
+
+      if (reactionSnapshot.exists || likedBy.contains(uid)) {
+        likedBy.remove(uid);
+        transaction.delete(reactionRef);
+      } else {
+        likedBy.add(uid);
+        transaction.set(reactionRef, {
+          'uid': uid,
+          'createdAt': FieldValue.serverTimestamp(),
+        });
+      }
+      transaction.update(commentRef, {
+        'likedBy': likedBy.toList(),
+        'likeCount': likedBy.length,
+      });
+    });
+  }
+
+  String _commentAge(BuildContext context, dynamic value) {
+    final createdAt = _postDateFromData(value);
+    if (createdAt == null) return appText(context, 'now', 'ယခု');
+    final age = DateTime.now().difference(createdAt);
+    if (age.isNegative || age.inMinutes == 0) {
+      return appText(context, 'now', 'ယခု');
+    }
+    if (age.inHours == 0) {
+      return appText(context, '${age.inMinutes}m', '${age.inMinutes} မိနစ်');
+    }
+    if (age.inDays == 0) {
+      return appText(context, '${age.inHours}h', '${age.inHours} နာရီ');
+    }
+    if (age.inDays < 7) {
+      return appText(context, '${age.inDays}d', '${age.inDays} ရက်');
+    }
+    return '${createdAt.month}/${createdAt.day}/${createdAt.year}';
+  }
+
   @override
   Widget build(BuildContext context) {
+    final media = MediaQuery.of(context);
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final requestedHeight = media.size.height * 0.82;
+    final availableHeight = media.size.height - bottomInset - media.padding.top;
+    final sheetHeight = requestedHeight < availableHeight
+        ? requestedHeight
+        : availableHeight;
+    final theme = Theme.of(context);
+    final user = FirebaseAuth.instance.currentUser;
+    final userName = user?.displayName?.trim() ?? '';
+    final userInitial = userName.isEmpty
+        ? 'S'
+        : String.fromCharCode(userName.runes.first).toUpperCase();
+
     return SafeArea(
+      top: false,
       child: Padding(
         padding: EdgeInsets.only(bottom: bottomInset),
         child: SizedBox(
-          height: MediaQuery.of(context).size.height * 0.68,
-          child: Column(
-            children: [
-              const SizedBox(height: 8),
-              Container(
-                width: 40,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: Theme.of(
-                    context,
-                  ).colorScheme.onSurface.withValues(alpha: 0.24),
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.all(14),
-                child: Text(
-                  appText(context, 'Comments', 'မှတ်ချက်များ'),
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurface,
-                    fontSize: 17,
-                    fontWeight: FontWeight.bold,
+          height: sheetHeight,
+          child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+            stream: widget.postRef
+                .collection('comments')
+                .orderBy('createdAt', descending: true)
+                .snapshots(),
+            builder: (context, snapshot) {
+              final docs = snapshot.data?.docs ?? [];
+              return Column(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 14, 8, 12),
+                    child: Row(
+                      children: [
+                        const SizedBox(width: 40),
+                        Expanded(
+                          child: Center(
+                            child: Text(
+                              appText(
+                                context,
+                                'Comments (${docs.length})',
+                                'မှတ်ချက်များ (${docs.length})',
+                              ),
+                              style: TextStyle(
+                                color: theme.colorScheme.onSurface,
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: appText(context, 'Close', 'ပိတ်ရန်'),
+                          onPressed: () => Navigator.of(context).maybePop(),
+                          icon: Icon(
+                            Icons.close,
+                            color: theme.colorScheme.onSurfaceVariant,
+                            size: 21,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-              ),
-              Expanded(
-                child: StreamBuilder<QuerySnapshot>(
-                  stream: widget.postRef
-                      .collection('comments')
-                      .orderBy('createdAt', descending: true)
-                      .snapshots(),
-                  builder: (context, snapshot) {
-                    if (snapshot.hasError) {
-                      return Center(
-                        child: Text(
-                          appText(
-                            context,
-                            'Could not load comments.',
-                            'Comment ဖတ်မရပါ',
-                          ),
-                          style: TextStyle(
-                            color: Theme.of(
-                              context,
-                            ).colorScheme.onSurface.withValues(alpha: 0.6),
-                          ),
-                        ),
-                      );
-                    }
-                    final docs = snapshot.data?.docs ?? [];
-                    if (docs.isEmpty) {
-                      return Center(
-                        child: Text(
-                          appText(
-                            context,
-                            'No comments yet.',
-                            'Comment မရှိသေးပါ',
-                          ),
-                          style: TextStyle(
-                            color: Theme.of(
-                              context,
-                            ).colorScheme.onSurface.withValues(alpha: 0.6),
-                          ),
-                        ),
-                      );
-                    }
-                    return ListView.separated(
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
-                      itemCount: docs.length,
-                      separatorBuilder: (_, __) => const SizedBox(height: 6),
-                      itemBuilder: (context, index) {
-                        final data = docs[index].data() as Map<String, dynamic>;
-                        final commenterId = data['uid']?.toString();
-                        final name =
-                            (data['authorName'] as String?) ?? 'BoAungDin User';
-                        final text = (data['text'] as String?) ?? '';
-                        return StreamBuilder<
-                          DocumentSnapshot<Map<String, dynamic>>
-                        >(
-                          stream: commenterId == null || commenterId.isEmpty
-                              ? null
-                              : FirebaseFirestore.instance
-                                    .collection('publicProfiles')
-                                    .doc(commenterId)
-                                    .snapshots(),
-                          builder: (context, profileSnapshot) {
-                            final profile = profileSnapshot.data?.data() ?? {};
-                            final displayName = (profile['displayName'] ?? name)
-                                .toString();
-                            final photoUrl = (profile['photoUrl'] ?? '')
-                                .toString();
-                            final initial = displayName.trim().isEmpty
-                                ? 'S'
-                                : String.fromCharCode(
-                                    displayName.trim().runes.first,
-                                  ).toUpperCase();
-                            final isDark =
-                                Theme.of(context).brightness == Brightness.dark;
-
-                            return Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                InkWell(
-                                  onTap:
-                                      commenterId == null || commenterId.isEmpty
-                                      ? null
-                                      : () {
-                                          Navigator.of(context).push(
-                                            MaterialPageRoute<void>(
-                                              builder: (_) => ProfilePage(
-                                                userId: commenterId,
-                                                onSignOut: widget.onSignOut,
-                                                postBuilder:
-                                                    (post, canManage) =>
-                                                        AnnouncementPostCard(
-                                                          document: post,
-                                                          canManage: canManage,
-                                                          onSignOut:
-                                                              widget.onSignOut,
-                                                        ),
+                  Divider(
+                    height: 1,
+                    thickness: 0.6,
+                    color: theme.colorScheme.outlineVariant,
+                  ),
+                  Expanded(
+                    child: snapshot.hasError
+                        ? Center(
+                            child: Text(
+                              appText(
+                                context,
+                                'Could not load comments.',
+                                'Comment ဖတ်မရပါ',
+                              ),
+                              style: TextStyle(
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          )
+                        : docs.isEmpty
+                        ? Center(
+                            child: Text(
+                              appText(
+                                context,
+                                'No comments yet.',
+                                'Comment မရှိသေးပါ',
+                              ),
+                              style: TextStyle(
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          )
+                        : ListView.separated(
+                            padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+                            itemCount: docs.length,
+                            separatorBuilder: (_, _) =>
+                                const SizedBox(height: 20),
+                            itemBuilder: (context, index) {
+                              final data = docs[index].data();
+                              final commenterId = data['uid']?.toString();
+                              final name =
+                                  (data['authorName'] as String?) ??
+                                  'BoAungDin User';
+                              final text = (data['text'] as String?) ?? '';
+                              final commentRef = docs[index].reference;
+                              final age = _commentAge(
+                                context,
+                                data['createdAt'],
+                              );
+                              return StreamBuilder<
+                                DocumentSnapshot<Map<String, dynamic>>
+                              >(
+                                stream:
+                                    commenterId == null || commenterId.isEmpty
+                                    ? null
+                                    : FirebaseFirestore.instance
+                                          .collection('publicProfiles')
+                                          .doc(commenterId)
+                                          .snapshots(),
+                                builder: (context, profileSnapshot) {
+                                  final profile =
+                                      profileSnapshot.data?.data() ?? {};
+                                  final displayName =
+                                      (profile['displayName'] ?? name)
+                                          .toString();
+                                  final photoUrl = (profile['photoUrl'] ?? '')
+                                      .toString();
+                                  final initial = displayName.trim().isEmpty
+                                      ? 'S'
+                                      : String.fromCharCode(
+                                          displayName.trim().runes.first,
+                                        ).toUpperCase();
+                                  return Row(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      InkWell(
+                                        onTap:
+                                            commenterId == null ||
+                                                commenterId.isEmpty
+                                            ? null
+                                            : () {
+                                                Navigator.of(context).push(
+                                                  MaterialPageRoute<void>(
+                                                    builder: (_) => ProfilePage(
+                                                      userId: commenterId,
+                                                      onSignOut:
+                                                          widget.onSignOut,
+                                                      postBuilder:
+                                                          (post, canManage) =>
+                                                              AnnouncementPostCard(
+                                                                document: post,
+                                                                canManage:
+                                                                    canManage,
+                                                                onSignOut: widget
+                                                                    .onSignOut,
+                                                              ),
+                                                    ),
+                                                  ),
+                                                );
+                                              },
+                                        customBorder: const CircleBorder(),
+                                        child: CircleAvatar(
+                                          radius: 18,
+                                          backgroundColor: theme
+                                              .colorScheme
+                                              .surfaceContainerHighest,
+                                          backgroundImage: photoUrl.isEmpty
+                                              ? null
+                                              : NetworkImage(photoUrl),
+                                          child: photoUrl.isEmpty
+                                              ? Text(
+                                                  initial,
+                                                  style: TextStyle(
+                                                    color: theme
+                                                        .colorScheme
+                                                        .onSurfaceVariant,
+                                                    fontWeight: FontWeight.w600,
+                                                  ),
+                                                )
+                                              : null,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              displayName,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                color: theme
+                                                    .colorScheme
+                                                    .onSurfaceVariant,
+                                                fontSize: 13,
+                                                fontWeight: FontWeight.w600,
                                               ),
                                             ),
-                                          );
-                                        },
-                                  borderRadius: BorderRadius.circular(24),
-                                  child: CircleAvatar(
-                                    radius: 19,
-                                    backgroundColor: const Color(0xFF26362E),
-                                    backgroundImage: photoUrl.isEmpty
-                                        ? null
-                                        : NetworkImage(photoUrl),
-                                    child: photoUrl.isEmpty
-                                        ? Text(
-                                            initial,
-                                            style: const TextStyle(
-                                              color: appYellow,
-                                              fontWeight: FontWeight.bold,
+                                            const SizedBox(height: 4),
+                                            Text(
+                                              text,
+                                              style: TextStyle(
+                                                color:
+                                                    theme.colorScheme.onSurface,
+                                                fontSize: 14,
+                                                height: 1.35,
+                                              ),
                                             ),
-                                          )
-                                        : null,
-                                  ),
-                                ),
-                                const SizedBox(width: 9),
-                                Expanded(
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 10,
-                                      vertical: 8,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: isDark
-                                          ? const Color(0xFF202A24)
-                                          : const Color(0xFFECEAF5),
-                                      borderRadius: const BorderRadius.only(
-                                        topLeft: Radius.circular(4),
-                                        topRight: Radius.circular(16),
-                                        bottomLeft: Radius.circular(16),
-                                        bottomRight: Radius.circular(16),
-                                      ),
-                                      border: Border.all(
-                                        color: Theme.of(context)
-                                            .colorScheme
-                                            .primary
-                                            .withValues(alpha: 0.18),
-                                      ),
-                                    ),
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          displayName,
-                                          style: TextStyle(
-                                            color: Theme.of(
-                                              context,
-                                            ).colorScheme.primary,
-                                            fontWeight: FontWeight.bold,
-                                            fontSize: 13,
-                                          ),
+                                            const SizedBox(height: 8),
+                                            StreamBuilder<
+                                              DocumentSnapshot<
+                                                Map<String, dynamic>
+                                              >
+                                            >(
+                                              stream: commentRef
+                                                  .collection('reactions')
+                                                  .doc(
+                                                    FirebaseAuth
+                                                            .instance
+                                                            .currentUser
+                                                            ?.uid ??
+                                                        '__signed_out__',
+                                                  )
+                                                  .snapshots(),
+                                              builder: (context, likeSnapshot) {
+                                                final liked =
+                                                    likeSnapshot.data?.exists ==
+                                                    true;
+                                                final likeCount =
+                                                    (data['likeCount']
+                                                        as int?) ??
+                                                    0;
+                                                return Row(
+                                                  children: [
+                                                    Text(
+                                                      age,
+                                                      style: TextStyle(
+                                                        color: theme
+                                                            .colorScheme
+                                                            .onSurfaceVariant
+                                                            .withValues(
+                                                              alpha: 0.8,
+                                                            ),
+                                                        fontSize: 12,
+                                                      ),
+                                                    ),
+                                                    const SizedBox(width: 10),
+                                                    InkWell(
+                                                      onTap: () =>
+                                                          _toggleCommentLike(
+                                                            commentRef,
+                                                          ),
+                                                      child: Text(
+                                                        appText(
+                                                          context,
+                                                          likeCount > 0
+                                                              ? 'Like · $likeCount'
+                                                              : 'Like',
+                                                          likeCount > 0
+                                                              ? 'Like · $likeCount'
+                                                              : 'Like',
+                                                        ),
+                                                        style: TextStyle(
+                                                          color: liked
+                                                              ? theme
+                                                                    .colorScheme
+                                                                    .primary
+                                                              : theme
+                                                                    .colorScheme
+                                                                    .onSurfaceVariant,
+                                                          fontSize: 12,
+                                                          fontWeight: liked
+                                                              ? FontWeight.w700
+                                                              : FontWeight.w600,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    const SizedBox(width: 12),
+                                                    InkWell(
+                                                      onTap: () => _startReply(
+                                                        docs[index].id,
+                                                        displayName,
+                                                      ),
+                                                      child: Text(
+                                                        appText(
+                                                          context,
+                                                          'Reply',
+                                                          'ပြန်စာ',
+                                                        ),
+                                                        style: TextStyle(
+                                                          color: theme
+                                                              .colorScheme
+                                                              .onSurfaceVariant,
+                                                          fontSize: 12,
+                                                          fontWeight:
+                                                              FontWeight.w600,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                );
+                                              },
+                                            ),
+                                            StreamBuilder<
+                                              QuerySnapshot<
+                                                Map<String, dynamic>
+                                              >
+                                            >(
+                                              stream: commentRef
+                                                  .collection('replies')
+                                                  .orderBy('createdAt')
+                                                  .snapshots(),
+                                              builder: (context, replySnapshot) {
+                                                final replies =
+                                                    replySnapshot.data?.docs ??
+                                                    [];
+                                                if (replies.isEmpty) {
+                                                  return const SizedBox.shrink();
+                                                }
+                                                return Padding(
+                                                  padding:
+                                                      const EdgeInsets.only(
+                                                        top: 10,
+                                                      ),
+                                                  child: Column(
+                                                    crossAxisAlignment:
+                                                        CrossAxisAlignment
+                                                            .start,
+                                                    children: [
+                                                      for (final reply
+                                                          in replies)
+                                                        Builder(
+                                                          builder: (context) {
+                                                            final replyData =
+                                                                reply.data();
+                                                            final replyName =
+                                                                (replyData['authorName']
+                                                                    as String?) ??
+                                                                'BoAungDin User';
+                                                            final replyText =
+                                                                (replyData['text']
+                                                                    as String?) ??
+                                                                '';
+                                                            final replyAge =
+                                                                _commentAge(
+                                                                  context,
+                                                                  replyData['createdAt'],
+                                                                );
+                                                            return Padding(
+                                                              padding:
+                                                                  const EdgeInsets.only(
+                                                                    bottom: 8,
+                                                                  ),
+                                                              child: Row(
+                                                                crossAxisAlignment:
+                                                                    CrossAxisAlignment
+                                                                        .start,
+                                                                children: [
+                                                                  CircleAvatar(
+                                                                    radius: 12,
+                                                                    backgroundColor: theme
+                                                                        .colorScheme
+                                                                        .surfaceContainerHighest,
+                                                                    child: Text(
+                                                                      replyName
+                                                                              .trim()
+                                                                              .isEmpty
+                                                                          ? 'S'
+                                                                          : replyName.trim()[0].toUpperCase(),
+                                                                      style: TextStyle(
+                                                                        color: theme
+                                                                            .colorScheme
+                                                                            .onSurfaceVariant,
+                                                                        fontSize:
+                                                                            9,
+                                                                        fontWeight:
+                                                                            FontWeight.w700,
+                                                                      ),
+                                                                    ),
+                                                                  ),
+                                                                  const SizedBox(
+                                                                    width: 8,
+                                                                  ),
+                                                                  Expanded(
+                                                                    child: Column(
+                                                                      crossAxisAlignment:
+                                                                          CrossAxisAlignment
+                                                                              .start,
+                                                                      children: [
+                                                                        Text(
+                                                                          replyName,
+                                                                          style: TextStyle(
+                                                                            color:
+                                                                                theme.colorScheme.onSurfaceVariant,
+                                                                            fontSize:
+                                                                                12,
+                                                                            fontWeight:
+                                                                                FontWeight.w700,
+                                                                          ),
+                                                                        ),
+                                                                        const SizedBox(
+                                                                          height:
+                                                                              2,
+                                                                        ),
+                                                                        Text(
+                                                                          replyText,
+                                                                          style: TextStyle(
+                                                                            color:
+                                                                                theme.colorScheme.onSurface,
+                                                                            fontSize:
+                                                                                13,
+                                                                          ),
+                                                                        ),
+                                                                        const SizedBox(
+                                                                          height:
+                                                                              3,
+                                                                        ),
+                                                                        Text(
+                                                                          replyAge,
+                                                                          style: TextStyle(
+                                                                            color:
+                                                                                theme.colorScheme.onSurfaceVariant,
+                                                                            fontSize:
+                                                                                11,
+                                                                          ),
+                                                                        ),
+                                                                      ],
+                                                                    ),
+                                                                  ),
+                                                                ],
+                                                              ),
+                                                            );
+                                                          },
+                                                        ),
+                                                    ],
+                                                  ),
+                                                );
+                                              },
+                                            ),
+                                          ],
                                         ),
-                                        const SizedBox(height: 5),
-                                        Text(
-                                          text,
-                                          style: TextStyle(
-                                            color: Theme.of(
-                                              context,
-                                            ).colorScheme.onSurface,
-                                            fontSize: 14,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            );
-                          },
-                        );
-                      },
-                    );
-                  },
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _controller,
-                        maxLines: 3,
-                        minLines: 1,
-                        style: TextStyle(
-                          color: Theme.of(context).colorScheme.onSurface,
-                        ),
-                        decoration: InputDecoration(
-                          hintText: 'Comment ရေးပါ...',
-                          hintStyle: TextStyle(
-                            color: Theme.of(
-                              context,
-                            ).colorScheme.onSurface.withValues(alpha: 0.5),
+                                      ),
+                                    ],
+                                  );
+                                },
+                              );
+                            },
                           ),
-                          filled: true,
-                          fillColor: Theme.of(
-                            context,
-                          ).colorScheme.surfaceContainerHighest,
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(18),
-                            borderSide: BorderSide(
-                              color: Theme.of(
+                  ),
+                  Divider(
+                    height: 1,
+                    thickness: 0.6,
+                    color: theme.colorScheme.outlineVariant,
+                  ),
+                  if (_replyingToName != null)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              appText(
                                 context,
-                              ).colorScheme.primary.withValues(alpha: 0.35),
+                                'Replying to $_replyingToName',
+                                '$_replyingToName ကို ပြန်စာရေးနေသည်',
+                              ),
+                              style: TextStyle(
+                                color: theme.colorScheme.onSurfaceVariant,
+                                fontSize: 12,
+                              ),
                             ),
                           ),
-                          enabledBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(18),
-                            borderSide: BorderSide(
-                              color: Theme.of(
-                                context,
-                              ).colorScheme.primary.withValues(alpha: 0.25),
+                          IconButton(
+                            tooltip: appText(context, 'Cancel', 'ပယ်ဖျက်'),
+                            onPressed: () {
+                              setState(() {
+                                _replyingToCommentId = null;
+                                _replyingToName = null;
+                              });
+                            },
+                            icon: Icon(
+                              Icons.close,
+                              size: 18,
+                              color: theme.colorScheme.onSurfaceVariant,
                             ),
                           ),
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 10,
-                          ),
-                        ),
-                        onSubmitted: (_) => _sendComment(),
+                        ],
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    IconButton.filled(
-                      onPressed: _sending ? null : _sendComment,
-                      icon: _sending
-                          ? const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: Colors.white,
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+                    child: Row(
+                      children: [
+                        CircleAvatar(
+                          radius: 17,
+                          backgroundColor:
+                              theme.colorScheme.surfaceContainerHighest,
+                          backgroundImage: user?.photoURL == null
+                              ? null
+                              : NetworkImage(user!.photoURL!),
+                          child: user?.photoURL == null
+                              ? Text(
+                                  userInitial,
+                                  style: TextStyle(
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                )
+                              : null,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: TextField(
+                            controller: _controller,
+                            minLines: 1,
+                            maxLines: 4,
+                            textInputAction: TextInputAction.send,
+                            onSubmitted: (_) => _sendComment(),
+                            style: TextStyle(
+                              color: theme.colorScheme.onSurface,
+                              fontSize: 14,
+                            ),
+                            decoration: InputDecoration(
+                              hintText: appText(
+                                context,
+                                _replyingToName == null
+                                    ? 'Add a comment...'
+                                    : 'Reply to $_replyingToName...',
+                                _replyingToName == null
+                                    ? 'မှတ်ချက်ရေးပါ...'
+                                    : '$_replyingToName ကို ပြန်စာရေးပါ...',
                               ),
-                            )
-                          : const Icon(Icons.send),
+                              hintStyle: TextStyle(
+                                color: theme.colorScheme.onSurfaceVariant,
+                                fontSize: 14,
+                              ),
+                              filled: true,
+                              fillColor:
+                                  theme.colorScheme.surfaceContainerHighest,
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 10,
+                              ),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(24),
+                                borderSide: BorderSide.none,
+                              ),
+                              enabledBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(24),
+                                borderSide: BorderSide.none,
+                              ),
+                              suffixIcon: IconButton(
+                                tooltip: appText(
+                                  context,
+                                  'Post comment',
+                                  'Comment ပို့ရန်',
+                                ),
+                                onPressed: _sending ? null : _sendComment,
+                                icon: _sending
+                                    ? const SizedBox(
+                                        width: 18,
+                                        height: 18,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                        ),
+                                      )
+                                    : Icon(
+                                        Icons.send_rounded,
+                                        color: theme.colorScheme.onSurface,
+                                        size: 20,
+                                      ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                  ],
-                ),
-              ),
-            ],
+                  ),
+                ],
+              );
+            },
           ),
         ),
       ),
@@ -1404,11 +2349,13 @@ class AnnouncementPostCard extends StatefulWidget {
     required this.document,
     required this.canManage,
     this.onSignOut,
+    this.onDeleted,
   });
 
   final DocumentSnapshot document;
   final bool canManage;
   final Future<void> Function()? onSignOut;
+  final VoidCallback? onDeleted;
 
   @override
   State<AnnouncementPostCard> createState() => _AnnouncementPostCardState();
@@ -1423,7 +2370,9 @@ class _AnnouncementPostCardState extends State<AnnouncementPostCard> {
     'sad': '😢',
     'angry': '😡',
   };
-  bool _showReactions = false;
+  bool _reactionSaving = false;
+  bool _showReactionTray = false;
+  bool _deletingPost = false;
 
   @override
   void initState() {
@@ -1489,18 +2438,90 @@ class _AnnouncementPostCardState extends State<AnnouncementPostCard> {
     });
   }
 
-  void _toggleReactionPicker() {
-    setState(() => _showReactions = !_showReactions);
+  void _toggleReactionTray() {
+    if (_reactionSaving) return;
+    setState(() => _showReactionTray = !_showReactionTray);
+  }
+
+  Widget _buildReactionTray() {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: theme.colorScheme.surfaceContainerHigh,
+            borderRadius: BorderRadius.circular(22),
+            border: Border.all(
+              color: theme.colorScheme.outlineVariant.withValues(alpha: 0.6),
+            ),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
+            child: Wrap(
+              spacing: 2,
+              children: [
+                for (final entry in _reactionEmojis.entries)
+                  Tooltip(
+                    message: entry.key,
+                    child: InkWell(
+                      onTap: _reactionSaving
+                          ? null
+                          : () {
+                              setState(() => _showReactionTray = false);
+                              unawaited(_chooseReaction(entry.key));
+                            },
+                      borderRadius: BorderRadius.circular(20),
+                      child: SizedBox(
+                        width: 38,
+                        height: 38,
+                        child: Center(
+                          child: Text(
+                            entry.value,
+                            style: const TextStyle(fontSize: 18),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _chooseReaction(String reaction) async {
-    await _setReaction(reaction);
-    if (mounted) setState(() => _showReactions = false);
+    if (_reactionSaving) return;
+    setState(() => _reactionSaving = true);
+    try {
+      await _setReaction(reaction);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                appText(
+                  context,
+                  'Could not save your reaction: $error',
+                  'Reaction သိမ်းမရပါ: $error',
+                ),
+              ),
+            ),
+          );
+      }
+    } finally {
+      if (mounted) setState(() => _reactionSaving = false);
+    }
   }
 
   Future<void> _setReaction(String reaction) async {
     final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return;
+    if (uid == null) throw StateError('အရင်ဆုံး အကောင့်ဝင်ပါ။');
 
     final messenger = ScaffoldMessenger.maybeOf(context);
     final postData = widget.document.data() as Map<String, dynamic>;
@@ -1641,11 +2662,18 @@ class _AnnouncementPostCardState extends State<AnnouncementPostCard> {
   }
 
   Future<void> _deletePost() async {
+    if (_deletingPost) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('Post ဖျက်မလား'),
-        content: const Text('Post နှင့် comment တွေကို ဖျက်ပါမည်။'),
+        content: Text(
+          appText(
+            context,
+            'This post, its comments, and reactions will be deleted.',
+            'Post, comment နှင့် reaction များကို ဖျက်ပါမည်။',
+          ),
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
@@ -1661,21 +2689,72 @@ class _AnnouncementPostCardState extends State<AnnouncementPostCard> {
     );
     if (confirmed != true) return;
 
-    final comments = await widget.document.reference
-        .collection('comments')
-        .get();
-    final reactions = await widget.document.reference
-        .collection('reactions')
-        .get();
-    final batch = FirebaseFirestore.instance.batch();
-    for (final comment in comments.docs) {
-      batch.delete(comment.reference);
+    setState(() => _deletingPost = true);
+    try {
+      final user = FirebaseAuth.instance.currentUser;
+      if (user == null) throw StateError('အရင်ဆုံး အကောင့်ဝင်ပါ။');
+      final token = await user.getIdToken();
+      if (token == null || token.isEmpty) {
+        throw StateError('အကောင့်အတည်ပြုမရပါ။ ပြန်ဝင်ပြီး ထပ်ကြိုးစားပါ။');
+      }
+
+      final baseUrl = backendBaseUrl.replaceFirst(RegExp(r'/+$'), '');
+      final uri = Uri.parse(
+        '$baseUrl/api/posts/${Uri.encodeComponent(widget.document.id)}/delete',
+      );
+      final response = await http
+          .post(
+            uri,
+            headers: {
+              'Authorization': 'Bearer $token',
+              'Accept': 'application/json',
+            },
+          )
+          .timeout(const Duration(seconds: 45));
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        var message = 'HTTP ${response.statusCode}';
+        final body = response.body.trim();
+        if (body.isNotEmpty) {
+          try {
+            final decoded = jsonDecode(body);
+            message = decoded is Map<String, dynamic>
+                ? (decoded['error']?.toString() ?? message)
+                : body;
+          } on FormatException {
+            message = body;
+          }
+        }
+        throw Exception(message);
+      }
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            appText(context, 'Post deleted.', 'Post ဖျက်ပြီးပါပြီ။'),
+          ),
+        ),
+      );
+      widget.onDeleted?.call();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                appText(
+                  context,
+                  'Could not delete post: $error',
+                  'Post ဖျက်မရပါ။ $error',
+                ),
+              ),
+            ),
+          );
+      }
+    } finally {
+      if (mounted) setState(() => _deletingPost = false);
     }
-    for (final reaction in reactions.docs) {
-      batch.delete(reaction.reference);
-    }
-    batch.delete(widget.document.reference);
-    await batch.commit();
   }
 
   void _openComments() {
@@ -1734,7 +2813,16 @@ class _AnnouncementPostCardState extends State<AnnouncementPostCard> {
     final theme = Theme.of(context);
     final foregroundColor = theme.colorScheme.onSurface;
     final data = widget.document.data() as Map<String, dynamic>;
+    final title = (data['title'] ?? '').toString();
     final text = (data['text'] ?? '').toString();
+    final titleColorName = postTextColorName(data['titleColor']);
+    final postTitleColor = titleColorName == null
+        ? foregroundColor
+        : postComposerTextColorFor(titleColorName, theme.brightness);
+    final textColorName = postTextColorName(data['textColor']);
+    final postTextColor = textColorName == null
+        ? foregroundColor
+        : postComposerTextColorFor(textColorName, theme.brightness);
     final mediaUrl = data['imageUrl']?.toString();
     final mediaType = data['mediaType']?.toString();
     final storedImageUrls = data['imageUrls'];
@@ -1769,8 +2857,8 @@ class _AnnouncementPostCardState extends State<AnnouncementPostCard> {
       width: double.infinity,
       margin: const EdgeInsets.only(bottom: 2),
       decoration: BoxDecoration(
-        color: theme.colorScheme.surface,
-        borderRadius: BorderRadius.circular(15),
+        color: theme.scaffoldBackgroundColor,
+        borderRadius: BorderRadius.zero,
         border: Border.all(
           color: theme.colorScheme.primary.withValues(alpha: 0.3),
         ),
@@ -1830,7 +2918,7 @@ class _AnnouncementPostCardState extends State<AnnouncementPostCard> {
                               children: [
                                 CircleAvatar(
                                   radius: 21,
-                                  backgroundColor: const Color(0xFF26362E),
+                                  backgroundColor: const Color(0xFF262626),
                                   backgroundImage: photoUrl.isEmpty
                                       ? null
                                       : NetworkImage(photoUrl),
@@ -1895,12 +2983,21 @@ class _AnnouncementPostCardState extends State<AnnouncementPostCard> {
                         IconButton(
                           tooltip: 'Delete post',
                           visualDensity: VisualDensity.compact,
-                          onPressed: _deletePost,
-                          icon: const Icon(
-                            Icons.delete_outline,
-                            color: appRed,
-                            size: 18,
-                          ),
+                          onPressed: _deletingPost ? null : _deletePost,
+                          icon: _deletingPost
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: appRed,
+                                  ),
+                                )
+                              : const Icon(
+                                  Icons.delete_outline,
+                                  color: appRed,
+                                  size: 18,
+                                ),
                         ),
                       ],
                     ],
@@ -1940,21 +3037,42 @@ class _AnnouncementPostCardState extends State<AnnouncementPostCard> {
                     IconButton(
                       tooltip: 'Delete post',
                       visualDensity: VisualDensity.compact,
-                      onPressed: _deletePost,
-                      icon: const Icon(
-                        Icons.delete_outline,
-                        color: appRed,
-                        size: 20,
-                      ),
+                      onPressed: _deletingPost ? null : _deletePost,
+                      icon: _deletingPost
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: appRed,
+                              ),
+                            )
+                          : const Icon(
+                              Icons.delete_outline,
+                              color: appRed,
+                              size: 20,
+                            ),
                     ),
                   ],
                 ],
               ),
             ),
+          if (title.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: Text(
+                title,
+                style: TextStyle(
+                  color: postTitleColor,
+                  fontSize: 16,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
           if (text.isNotEmpty)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-              child: _ExpandablePostText(text: text),
+              child: _ExpandablePostText(text: text, color: postTextColor),
             ),
           if (mediaType == 'image' && imageUrls.isNotEmpty)
             imageUrls.length == 1
@@ -2015,35 +3133,41 @@ class _AnnouncementPostCardState extends State<AnnouncementPostCard> {
                   ? commenterIds.length
                   : (data['commentCount'] as int? ?? 0);
 
-              return Padding(
-                padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
-                    StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-                      stream: uid == null
-                          ? null
-                          : widget.document.reference
-                                .collection('reactions')
-                                .doc(uid)
-                                .snapshots(),
-                      builder: (context, reactionSnapshot) {
-                        final reactionType = reactionSnapshot.data
-                            ?.data()?['type']
-                            ?.toString();
-                        final emoji =
-                            _reactionEmojis[reactionType] ??
-                            (liked ? _reactionEmojis['like'] : null);
-                        final activeReaction =
-                            reactionType ?? (liked ? 'like' : null);
-                        return Stack(
-                          clipBehavior: Clip.none,
-                          alignment: Alignment.bottomLeft,
-                          children: [
-                            _ActionCountButton(
-                              tooltip: 'React',
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  AnimatedSize(
+                    duration: const Duration(milliseconds: 180),
+                    curve: Curves.easeOut,
+                    child: _showReactionTray
+                        ? _buildReactionTray()
+                        : const SizedBox.shrink(),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+                          stream: uid == null
+                              ? null
+                              : widget.document.reference
+                                    .collection('reactions')
+                                    .doc(uid)
+                                    .snapshots(),
+                          builder: (context, reactionSnapshot) {
+                            final reactionType = reactionSnapshot.data
+                                ?.data()?['type']
+                                ?.toString();
+                            final emoji =
+                                _reactionEmojis[reactionType] ??
+                                (liked ? _reactionEmojis['like'] : null);
+                            return _ActionCountButton(
+                              tooltip: appText(context, 'Like', 'Like ပေးရန်'),
                               count: likedBy.length,
-                              onPressed: _toggleReactionPicker,
+                              onPressed: _reactionSaving
+                                  ? null
+                                  : _toggleReactionTray,
                               icon: emoji == null
                                   ? Icon(
                                       Icons.favorite_border,
@@ -2056,138 +3180,63 @@ class _AnnouncementPostCardState extends State<AnnouncementPostCard> {
                                       emoji,
                                       style: const TextStyle(fontSize: 20),
                                     ),
+                            );
+                          },
+                        ),
+                        _ActionCountButton(
+                          tooltip: 'Comment',
+                          count: commentCount,
+                          onPressed: _openComments,
+                          icon: Icon(
+                            Icons.mode_comment_outlined,
+                            color: foregroundColor.withValues(alpha: 0.8),
+                            size: 21,
+                          ),
+                        ),
+                        _ActionCountButton(
+                          tooltip: 'Share',
+                          count: shareCount,
+                          onPressed: () =>
+                              _sharePost(text, mediaUrl, imageUrls),
+                          icon: Icon(
+                            Icons.share_outlined,
+                            color: foregroundColor.withValues(alpha: 0.8),
+                            size: 21,
+                          ),
+                        ),
+                        _ActionCountButton(
+                          tooltip: appText(
+                            context,
+                            'Post views',
+                            'ကြည့်ရှုမှု',
+                          ),
+                          count: viewCount,
+                          onPressed: null,
+                          icon: Icon(
+                            Icons.visibility_outlined,
+                            color: foregroundColor.withValues(alpha: 0.8),
+                            size: 21,
+                          ),
+                        ),
+                        if (mediaType == 'video')
+                          _ActionCountButton(
+                            tooltip: appText(
+                              context,
+                              'Video plays',
+                              'ဗီဒီယိုဖွင့်မှု',
                             ),
-                            if (_showReactions)
-                              Positioned(
-                                left: 0,
-                                bottom: 40,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 4,
-                                    vertical: 2,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: theme
-                                        .colorScheme
-                                        .surfaceContainerHighest,
-                                    borderRadius: BorderRadius.circular(24),
-                                    border: Border.all(
-                                      color: theme.colorScheme.outlineVariant,
-                                    ),
-                                  ),
-                                  child: Wrap(
-                                    crossAxisAlignment:
-                                        WrapCrossAlignment.center,
-                                    spacing: 0,
-                                    children: [
-                                      ..._reactionEmojis.entries.map((entry) {
-                                        final isSelected =
-                                            activeReaction == entry.key;
-                                        return Tooltip(
-                                          message: entry.key,
-                                          child: InkWell(
-                                            onTap: () =>
-                                                _chooseReaction(entry.key),
-                                            borderRadius: BorderRadius.circular(
-                                              20,
-                                            ),
-                                            child: AnimatedContainer(
-                                              duration: const Duration(
-                                                milliseconds: 120,
-                                              ),
-                                              padding: const EdgeInsets.all(2),
-                                              decoration: BoxDecoration(
-                                                color: isSelected
-                                                    ? theme.colorScheme.primary
-                                                          .withValues(
-                                                            alpha: 0.2,
-                                                          )
-                                                    : Colors.transparent,
-                                                shape: BoxShape.circle,
-                                              ),
-                                              child: Text(
-                                                entry.value,
-                                                style: const TextStyle(
-                                                  fontSize: 16,
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                        );
-                                      }),
-                                      if (liked)
-                                        IconButton(
-                                          tooltip: 'Unlike',
-                                          visualDensity: VisualDensity.compact,
-                                          constraints: const BoxConstraints(
-                                            minWidth: 26,
-                                            minHeight: 26,
-                                          ),
-                                          padding: EdgeInsets.zero,
-                                          onPressed: () => _chooseReaction(
-                                            activeReaction ?? 'like',
-                                          ),
-                                          icon: Icon(
-                                            Icons.heart_broken_outlined,
-                                            size: 16,
-                                            color: theme.colorScheme.error,
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                          ],
-                        );
-                      },
+                            count: videoViewCount,
+                            onPressed: null,
+                            icon: Icon(
+                              Icons.play_circle_outline,
+                              color: foregroundColor.withValues(alpha: 0.8),
+                              size: 21,
+                            ),
+                          ),
+                      ],
                     ),
-                    _ActionCountButton(
-                      tooltip: 'Comment',
-                      count: commentCount,
-                      onPressed: _openComments,
-                      icon: Icon(
-                        Icons.mode_comment_outlined,
-                        color: foregroundColor.withValues(alpha: 0.8),
-                        size: 21,
-                      ),
-                    ),
-                    _ActionCountButton(
-                      tooltip: 'Share',
-                      count: shareCount,
-                      onPressed: () => _sharePost(text, mediaUrl, imageUrls),
-                      icon: Icon(
-                        Icons.share_outlined,
-                        color: foregroundColor.withValues(alpha: 0.8),
-                        size: 21,
-                      ),
-                    ),
-                    _ActionCountButton(
-                      tooltip: appText(context, 'Post views', 'ကြည့်ရှုမှု'),
-                      count: viewCount,
-                      onPressed: null,
-                      icon: Icon(
-                        Icons.visibility_outlined,
-                        color: foregroundColor.withValues(alpha: 0.8),
-                        size: 21,
-                      ),
-                    ),
-                    if (mediaType == 'video')
-                      _ActionCountButton(
-                        tooltip: appText(
-                          context,
-                          'Video plays',
-                          'ဗီဒီယိုဖွင့်မှု',
-                        ),
-                        count: videoViewCount,
-                        onPressed: null,
-                        icon: Icon(
-                          Icons.play_circle_outline,
-                          color: foregroundColor.withValues(alpha: 0.8),
-                          size: 21,
-                        ),
-                      ),
-                  ],
-                ),
+                  ),
+                ],
               );
             },
           ),
@@ -2361,7 +3410,7 @@ class _UserNotificationsPage extends StatelessWidget {
                   onTap: () => _openPost(context, notification),
                   leading: CircleAvatar(
                     radius: 19,
-                    backgroundColor: const Color(0xFF26362E),
+                    backgroundColor: const Color(0xFF262626),
                     backgroundImage: photoUrl.isEmpty
                         ? null
                         : NetworkImage(photoUrl),
@@ -2515,19 +3564,19 @@ class _ActionCountButton extends StatelessWidget {
         onTap: onPressed,
         borderRadius: BorderRadius.circular(20),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 8),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
               icon,
-              const SizedBox(width: 4),
+              const SizedBox(width: 3),
               Text(
                 '$count',
                 style: TextStyle(
                   color: Theme.of(
                     context,
                   ).colorScheme.onSurface.withValues(alpha: 0.75),
-                  fontSize: 12,
+                  fontSize: 10,
                   fontWeight: FontWeight.w600,
                 ),
               ),
@@ -2540,8 +3589,9 @@ class _ActionCountButton extends StatelessWidget {
 }
 
 class _ExpandablePostText extends StatefulWidget {
-  const _ExpandablePostText({required this.text});
+  const _ExpandablePostText({required this.text, required this.color});
   final String text;
+  final Color color;
 
   @override
   State<_ExpandablePostText> createState() => _ExpandablePostTextState();
@@ -2552,7 +3602,7 @@ class _ExpandablePostTextState extends State<_ExpandablePostText> {
 
   @override
   Widget build(BuildContext context) {
-    final textColor = Theme.of(context).colorScheme.onSurface;
+    final textColor = widget.color;
     return LayoutBuilder(
       builder: (context, constraints) {
         final painter = TextPainter(
@@ -2684,6 +3734,7 @@ class _PostImageGalleryState extends State<_PostImageGallery> {
 
 class FullScreenImagePage extends StatelessWidget {
   const FullScreenImagePage({super.key, required this.imageUrl});
+
   final String imageUrl;
 
   @override
@@ -2694,16 +3745,16 @@ class FullScreenImagePage extends StatelessWidget {
         backgroundColor: Colors.black,
         iconTheme: const IconThemeData(color: Colors.white),
       ),
-      body: InteractiveViewer(
-        minScale: 0.8,
-        maxScale: 5,
-        panEnabled: true,
-        child: Center(
+      body: Center(
+        child: InteractiveViewer(
           child: Image.network(
             imageUrl,
-            width: double.infinity,
-            height: double.infinity,
             fit: BoxFit.contain,
+            errorBuilder: (_, _, _) => const Icon(
+              Icons.broken_image_outlined,
+              color: Colors.white,
+              size: 48,
+            ),
           ),
         ),
       ),
@@ -2717,6 +3768,7 @@ class AnnouncementVideoPreview extends StatefulWidget {
     required this.videoUrl,
     required this.postReference,
   });
+
   final String videoUrl;
   final DocumentReference postReference;
 
@@ -2726,138 +3778,45 @@ class AnnouncementVideoPreview extends StatefulWidget {
 }
 
 class _AnnouncementVideoPreviewState extends State<AnnouncementVideoPreview> {
-  late final VideoPlayerController _controller;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = VideoPlayerController.networkUrl(Uri.parse(widget.videoUrl))
-      ..setVolume(0)
-      ..initialize()
-          .then((_) {
-            if (mounted) setState(() {});
-          })
-          .catchError((_) {});
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  void _openFullScreen() {
-    Navigator.push(
-      context,
-      MaterialPageRoute<void>(
-        builder: (_) => VideoPlayerScreen(
-          videoUrl: widget.videoUrl,
-          postReference: widget.postReference,
-        ),
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(10),
-      child: GestureDetector(
-        onTap: _openFullScreen,
-        child: AspectRatio(
-          aspectRatio: _controller.value.isInitialized
-              ? _controller.value.aspectRatio
-              : 16 / 9,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              Container(color: Colors.black),
-              if (_controller.value.isInitialized)
-                FittedBox(
-                  fit: BoxFit.cover,
-                  child: SizedBox(
-                    width: _controller.value.size.width,
-                    height: _controller.value.size.height,
-                    child: VideoPlayer(_controller),
-                  ),
-                )
-              else
-                const Center(
-                  child: CircularProgressIndicator(color: Colors.white),
-                ),
-              Container(
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [Colors.transparent, Colors.black38],
-                  ),
-                ),
-              ),
-              const Center(
-                child: CircleAvatar(
-                  radius: 28,
-                  backgroundColor: Colors.black54,
-                  child: Icon(Icons.play_arrow, color: Colors.white, size: 38),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-// ==========================================
-// ဗီဒီယို ကြည့်ဖို့ Screen အသစ်
-// ==========================================
-class VideoPlayerScreen extends StatefulWidget {
-  final String videoUrl;
-  final DocumentReference postReference;
-
-  const VideoPlayerScreen({
-    super.key,
-    required this.videoUrl,
-    required this.postReference,
-  });
-
-  @override
-  State<VideoPlayerScreen> createState() => _VideoPlayerScreenState();
-}
-
-class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   late VideoPlayerController _controller;
+  bool _isInitialized = false;
+  bool _isPlaying = false;
+  bool _hasTrackedView = false;
 
   @override
   void initState() {
     super.initState();
     _controller = VideoPlayerController.networkUrl(Uri.parse(widget.videoUrl))
-      ..initialize()
-          .then((_) {
-            if (mounted) {
-              setState(() {});
-              _controller.play();
-              _recordVideoView();
-            }
-          })
-          .catchError((_) {
-            if (mounted) setState(() {});
-          });
-    _controller.addListener(_videoListener);
+      ..initialize().then((_) {
+        if (mounted) setState(() => _isInitialized = true);
+      });
+    _controller.addListener(_onPlaybackUpdate);
   }
 
-  Future<void> _recordVideoView() async {
+  void _onPlaybackUpdate() {
+    if (!mounted) return;
+    final isPlaying = _controller.value.isPlaying;
+    if (isPlaying != _isPlaying) {
+      setState(() => _isPlaying = isPlaying);
+    }
+    if (isPlaying && !_hasTrackedView) {
+      _hasTrackedView = true;
+      _trackVideoView();
+    }
+  }
+
+  Future<void> _trackVideoView() async {
     final uid = FirebaseAuth.instance.currentUser?.uid;
     if (uid == null) return;
-
+    final viewRef = widget.postReference
+        .collection('videoViews')
+        .doc(uid);
     try {
-      await FirebaseFirestore.instance.runTransaction((transaction) async {
-        final viewRef = widget.postReference.collection('videoViews').doc(uid);
+      await FirebaseFirestore.instance.runTransaction<void>((
+        transaction,
+      ) async {
         final viewSnapshot = await transaction.get(viewRef);
         if (viewSnapshot.exists) return;
-        final postSnapshot = await transaction.get(widget.postReference);
-        if (!postSnapshot.exists) return;
         transaction.set(viewRef, {
           'uid': uid,
           'createdAt': FieldValue.serverTimestamp(),
@@ -2867,116 +3826,64 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         });
       });
     } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Video ကြည့်ရှုမှု သိမ်းမရပါ: $error')),
-        );
-      }
+      debugPrint('Video view count could not be saved: $error');
     }
-  }
-
-  void _videoListener() {
-    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
-    _controller.removeListener(_videoListener);
+    _controller.removeListener(_onPlaybackUpdate);
     _controller.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.black,
-        iconTheme: const IconThemeData(color: Colors.white),
-      ),
-      body: Center(
-        child: _controller.value.isInitialized
-            ? LayoutBuilder(
-                builder: (context, constraints) {
-                  return SizedBox(
-                    width: constraints.maxWidth,
-                    height: constraints.maxHeight,
-                    child: InteractiveViewer(
-                      minScale: 1,
-                      maxScale: 4,
-                      child: Stack(
-                        alignment: Alignment.bottomCenter,
-                        fit: StackFit.expand,
-                        children: [
-                          FittedBox(
-                            fit: BoxFit.contain,
-                            child: SizedBox(
-                              width: _controller.value.size.width,
-                              height: _controller.value.size.height,
-                              child: VideoPlayer(_controller),
-                            ),
+    return AspectRatio(
+      aspectRatio: 16 / 9,
+      child: _isInitialized
+          ? Stack(
+              alignment: Alignment.center,
+              children: [
+                VideoPlayer(_controller),
+                if (!_isPlaying)
+                  Positioned.fill(
+                    child: GestureDetector(
+                      onTap: () {
+                        _controller.play();
+                        setState(() {});
+                      },
+                      child: Container(
+                        color: Colors.black26,
+                        child: const Center(
+                          child: Icon(
+                            Icons.play_circle_fill,
+                            size: 64,
+                            color: Colors.white,
                           ),
-                          _ControlsOverlay(controller: _controller),
-                          Positioned(
-                            left: 12,
-                            right: 12,
-                            bottom: 12,
-                            child: VideoProgressIndicator(
-                              _controller,
-                              allowScrubbing: true,
-                              colors: const VideoProgressColors(
-                                playedColor: Colors.white,
-                                bufferedColor: Colors.white38,
-                                backgroundColor: Colors.white24,
-                              ),
-                            ),
-                          ),
-                        ],
+                        ),
                       ),
                     ),
-                  );
-                },
-              )
-            : const Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  CircularProgressIndicator(color: Colors.white),
-                  SizedBox(height: 12),
-                  Text(
-                    'ဗီဒီယို ဖွင့်နေသည်...',
-                    style: TextStyle(color: Colors.white70),
                   ),
-                ],
-              ),
-      ),
-    );
-  }
-}
-
-class _ControlsOverlay extends StatelessWidget {
-  const _ControlsOverlay({required this.controller});
-  final VideoPlayerController controller;
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      behavior: HitTestBehavior.translucent,
-      onTap: () {
-        controller.value.isPlaying ? controller.pause() : controller.play();
-      },
-      child: Center(
-        child: AnimatedSwitcher(
-          duration: const Duration(milliseconds: 150),
-          child: controller.value.isPlaying
-              ? const SizedBox.shrink(key: ValueKey('playing'))
-              : const CircleAvatar(
-                  key: ValueKey('paused'),
-                  radius: 34,
-                  backgroundColor: Colors.black54,
-                  child: Icon(Icons.play_arrow, color: Colors.white, size: 52),
-                ),
-        ),
-      ),
+                if (_isPlaying)
+                  Positioned(
+                    bottom: 8,
+                    right: 8,
+                    child: IconButton(
+                      icon: const Icon(
+                        Icons.pause_circle_filled,
+                        color: Colors.white,
+                        size: 36,
+                      ),
+                      onPressed: () {
+                        _controller.pause();
+                        setState(() {});
+                      },
+                    ),
+                  ),
+              ],
+            )
+          : const Center(child: CircularProgressIndicator()),
     );
   }
 }

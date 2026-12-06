@@ -1,0 +1,53 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isGroupAdmin(groupId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/communityGroups/$(groupId))
+        && get(/databases/$(database)/documents/communityGroups/$(groupId)).data.adminId == request.auth.uid;
+    }
+
+    function isGroupMember(groupId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/communityGroups/$(groupId))
+        && request.auth.uid in get(/databases/$(database)/documents/communityGroups/$(groupId)).data.memberIds;
+    }
+
+    match /communityGroups/{groupId} {
+      allow read: if signedIn();
+      allow create: if false;
+      allow update: if isGroupAdmin(groupId);
+      allow delete: if isGroupAdmin(groupId);
+
+      match /joinRequests/{userId} {
+        allow read: if signedIn() && (request.auth.uid == userId || isGroupAdmin(groupId));
+        allow create: if signedIn()
+          && request.auth.uid == userId
+          && request.resource.data.uid == request.auth.uid;
+        allow update: if isGroupAdmin(groupId);
+        allow delete: if isGroupAdmin(groupId) || request.auth.uid == userId;
+      }
+
+      match /posts/{postId} {
+        allow read: if signedIn()
+          && (isGroupMember(groupId)
+            || isGroupAdmin(groupId)
+            || resource.data.status == 'approved');
+        allow create: if signedIn()
+          && isGroupMember(groupId)
+          && request.resource.data.authorId == request.auth.uid
+          && request.resource.data.status == 'pending';
+        allow update: if isGroupAdmin(groupId);
+        allow delete: if isGroupAdmin(groupId)
+          || (signedIn()
+            && resource.data.authorId == request.auth.uid);
+      }
+    }
+
+  }
+}

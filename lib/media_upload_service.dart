@@ -11,6 +11,55 @@ import 'backend_config.dart';
 class MediaUploadService {
   static const _cacheControl = 'public, max-age=31536000, immutable';
 
+  static Future<void> saveProfileMedia({
+    required String field,
+    required String publicUrl,
+  }) async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) throw StateError('အရင်ဆုံး အကောင့်ဝင်ပါ။');
+    final token = await user.getIdToken();
+    if (token == null || token.isEmpty) {
+      throw StateError('အကောင့်အတည်ပြုမရပါ။ ပြန်ဝင်ပြီး ထပ်ကြိုးစားပါ။');
+    }
+
+    final response = await http
+        .post(
+          Uri.parse(
+            '${backendBaseUrl.replaceFirst(RegExp(r'/+$'), '')}/api/profile/media',
+          ),
+          headers: {
+            'Authorization': 'Bearer $token',
+            'Accept': 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: jsonEncode({'field': field, 'publicUrl': publicUrl}),
+        )
+        .timeout(const Duration(seconds: 30));
+    if (response.statusCode == 404) {
+      throw StateError(
+        'Render backend တွင် /api/profile/media route မရှိပါ။ backend/server.js ကို deploy လုပ်ပါ။',
+      );
+    }
+    final responseBody = response.body.trim();
+    if (responseBody.isEmpty) {
+      throw Exception('Backend response မရှိပါ။ HTTP ${response.statusCode}');
+    }
+    dynamic decoded;
+    try {
+      decoded = jsonDecode(responseBody);
+    } on FormatException {
+      throw Exception(
+        'Backend response မမှန်ကန်ပါ။ HTTP ${response.statusCode}',
+      );
+    }
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('Backend response မမှန်ကန်ပါ။');
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw Exception(decoded['error']?.toString() ?? 'Profile ပုံ သိမ်းမရပါ။');
+    }
+  }
+
   static Future<String> upload(XFile file, {required String category}) async {
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) throw Exception('အကောင့်ဝင်ပါ။');
@@ -44,7 +93,9 @@ class MediaUploadService {
       );
     }
 
-    final uri = Uri.parse('$backendBaseUrl/api/storage/upload').replace(
+    final uploadEndpoint =
+        '${backendBaseUrl.replaceFirst(RegExp(r'/+$'), '')}/api/storage/upload';
+    final uri = Uri.parse(uploadEndpoint).replace(
       queryParameters: {
         'category': category,
         'contentType': contentType,

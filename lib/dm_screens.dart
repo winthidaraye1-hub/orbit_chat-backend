@@ -1,13 +1,14 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 
+import 'block_service.dart';
 import 'dm_service.dart';
 import 'chat_screen.dart';
 import 'app_language.dart';
 import 'app_theme.dart';
 
-const _dmBackground = Color(0xFF0B0D17);
-const _dmCard = Color(0xFF151827);
+const _dmBackground = Color(0xFF000000);
+const _dmCard = Color(0xFF151515);
 
 class DmInboxPage extends StatefulWidget {
   const DmInboxPage({super.key});
@@ -23,6 +24,24 @@ class _DmInboxPageState extends State<DmInboxPage> {
   bool _searching = false;
   bool _openingChat = false;
   String? _searchMessage;
+  late Future<Set<String>> _blockedPeersFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _blockedPeersFuture = _loadBlockedPeers();
+  }
+
+  Future<Set<String>> _loadBlockedPeers() async {
+    try {
+      return (await BlockService.load()).blockedPeers;
+    } catch (error) {
+      debugPrint(
+        'Block settings could not be loaded; chats remain visible: $error',
+      );
+      return const <String>{};
+    }
+  }
 
   @override
   void dispose() {
@@ -52,15 +71,16 @@ class _DmInboxPageState extends State<DmInboxPage> {
       });
     } on FormatException catch (e) {
       if (mounted) setState(() => _searchMessage = e.message);
-    } catch (_) {
-      if (mounted)
+    } catch (error) {
+      if (mounted) {
         setState(
           () => _searchMessage = appText(
             context,
-            'Could not search. Check your internet connection and Firestore rules.',
-            'ရှာမရပါ။ Internet နဲ့ Firestore Rules ကိုစစ်ပါ။',
+            'Could not search: $error',
+            'ရှာမရပါ။ $error',
           ),
         );
+      }
     } finally {
       if (mounted) setState(() => _searching = false);
     }
@@ -81,13 +101,18 @@ class _DmInboxPageState extends State<DmInboxPage> {
           ),
         ),
       );
-    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _blockedPeersFuture = _loadBlockedPeers();
+        });
+      }
+    } catch (error) {
       if (mounted) {
         _showMessage(
           appText(
             context,
-            'Could not open chat. Check sign-in and Firestore rules.',
-            'Chat ဖွင့်မရပါ။ Sign in နဲ့ Firestore Rules ကိုစစ်ပါ။',
+            'Could not open chat: $error',
+            'Chat ဖွင့်မရပါ။ $error',
           ),
         );
       }
@@ -303,120 +328,200 @@ class _DmInboxPageState extends State<DmInboxPage> {
               ),
             ),
             Expanded(
-              child: StreamBuilder<List<QueryDocumentSnapshot<Map<String, dynamic>>>>(
-                stream: _service.watchMyChats(),
-                builder: (context, snapshot) {
-                  if (snapshot.hasError) {
-                    return _EmptyState(
-                      icon: Icons.cloud_off_outlined,
-                      text: appText(
-                        context,
-                        'Could not load chats. Check Firestore rules.',
-                        'စကားဝိုင်းများ မဖွင့်နိုင်ပါ။ Firestore Rules ကိုစစ်ပါ။',
+              child: FutureBuilder<Set<String>>(
+                future: _blockedPeersFuture,
+                builder: (context, blockedSnapshot) {
+                  if (blockedSnapshot.hasError) {
+                    return Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const _EmptyState(
+                            icon: Icons.cloud_off_outlined,
+                            text: 'Block စာရင်း ဖတ်မရပါ။',
+                          ),
+                          TextButton(
+                            onPressed: () {
+                              setState(
+                                () => _blockedPeersFuture = _loadBlockedPeers(),
+                              );
+                            },
+                            child: const Text('ပြန်စမ်းရန်'),
+                          ),
+                        ],
                       ),
                     );
                   }
-                  if (!snapshot.hasData) {
+                  if (!blockedSnapshot.hasData) {
                     return const Center(
                       child: CircularProgressIndicator(color: appYellow),
                     );
                   }
-                  final chats = snapshot.data!;
-                  if (chats.isEmpty) {
-                    return _EmptyState(
-                      icon: Icons.forum_outlined,
-                      text: appText(
-                        context,
-                        'No chats yet. Search for someone by username to start a conversation.',
-                        'စကားဝိုင်း မရှိသေးပါ။ Username နဲ့ လူတစ်ယောက်ကို ရှာပြီး စတင်စကားပြောပါ။',
-                      ),
-                    );
-                  }
-                  return ListView.separated(
-                    padding: const EdgeInsets.fromLTRB(14, 4, 14, 20),
-                    itemCount: chats.length,
-                    separatorBuilder: (_, __) => const SizedBox(height: 8),
-                    itemBuilder: (context, index) {
-                      final chat = chats[index];
-                      final ids =
-                          (chat.data()['participantIds'] as List<dynamic>?)
-                              ?.whereType<String>()
-                              .toList() ??
-                          <String>[];
-                      final otherIds = ids
-                          .where((uid) => uid != _service.currentUid)
-                          .toList();
-                      if (otherIds.isEmpty) return const SizedBox.shrink();
-                      final otherUid = otherIds.first;
-
-                      return FutureBuilder<PublicProfile?>(
-                        future: _service.getPublicProfile(otherUid),
-                        builder: (context, profileSnapshot) {
-                          final profile = profileSnapshot.data;
+                  return StreamBuilder<
+                    List<QueryDocumentSnapshot<Map<String, dynamic>>>
+                  >(
+                    stream: _service.watchMyChats(),
+                    builder: (context, snapshot) {
+                      if (snapshot.hasError) {
+                        return _EmptyState(
+                          icon: Icons.cloud_off_outlined,
+                          text: appText(
+                            context,
+                            'Could not load chats. Check Firestore rules.',
+                            'စကားဝိုင်းများ မဖွင့်နိုင်ပါ။ Firestore Rules ကိုစစ်ပါ။',
+                          ),
+                        );
+                      }
+                      if (!snapshot.hasData) {
+                        return const Center(
+                          child: CircularProgressIndicator(color: appYellow),
+                        );
+                      }
+                      final blockedPeers = blockedSnapshot.data!;
+                      final chats = snapshot.data!.where((chat) {
+                        if (chat.data()['type'] == 'group') return true;
+                        final ids =
+                            (chat.data()['participantIds'] as List<dynamic>?)
+                                ?.whereType<String>()
+                                .toList() ??
+                            <String>[];
+                        final otherIds = ids
+                            .where((uid) => uid != _service.currentUid)
+                            .toList();
+                        return otherIds.length == 1 &&
+                            !blockedPeers.contains(otherIds.first);
+                      }).toList();
+                      if (chats.isEmpty) {
+                        return _EmptyState(
+                          icon: Icons.forum_outlined,
+                          text: appText(
+                            context,
+                            'No chats yet. Search for someone by username to start a conversation.',
+                            'စကားဝိုင်း မရှိသေးပါ။ Username နဲ့ လူတစ်ယောက်ကို ရှာပြီး စတင်စကားပြောပါ။',
+                          ),
+                        );
+                      }
+                      return ListView.separated(
+                        padding: const EdgeInsets.fromLTRB(14, 4, 14, 20),
+                        itemCount: chats.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 8),
+                        itemBuilder: (context, index) {
+                          final chat = chats[index];
                           final data = chat.data();
-                          final preview =
-                              (data['lastMessage'] as String?) ??
-                              appText(
-                                context,
-                                'Start a conversation',
-                                'စကားဝိုင်းကို စတင်ပါ',
-                              );
-                          final displayName =
-                              profile?.displayName ??
-                              appText(context, 'User', 'အသုံးပြုသူ');
-
-                          return InkWell(
-                            onLongPress: () =>
-                                _showDeleteMenu(chat.id, displayName),
-                            borderRadius: BorderRadius.circular(17),
-                            child: ListTile(
-                              onTap: profile == null
-                                  ? null
-                                  : () => Navigator.of(context).push(
-                                      MaterialPageRoute<void>(
-                                        builder: (_) => ChatScreen(
-                                          chatId: chat.id,
-                                          otherUserName: profile.displayName,
-                                          otherUid: profile.uid,
-                                          otherUserPhoto:
-                                              profile.photoUrl ?? '',
-                                        ),
-                                      ),
-                                    ),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(17),
-                              ),
-                              tileColor: _dmCard,
-                              leading: _Avatar(
-                                name: profile?.displayName ?? '?',
-                                imageUrl: profile?.photoUrl,
-                                // 👇 isOnline ကို ဒီနေရာမှာ ထည့်ပါ
-                                isOnline: profile?.isOnline ?? false,
-                              ),
-                              title: Text(
-                                displayName,
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.w700,
+                          final ids =
+                              (data['participantIds'] as List<dynamic>?)
+                                  ?.whereType<String>()
+                                  .toList() ??
+                              <String>[];
+                          final otherIds = ids
+                              .where((uid) => uid != _service.currentUid)
+                              .toList();
+                          if (data['type'] == 'group') {
+                            final name =
+                                (data['groupName'] as String?) ??
+                                appText(
+                                  context,
+                                  'Group chat',
+                                  'Group စကားဝိုင်း',
+                                );
+                            return InkWell(
+                              onLongPress: () => _showDeleteMenu(chat.id, name),
+                              borderRadius: BorderRadius.circular(17),
+                              child: ListTile(
+                                onTap: () => _openExistingGroup(chat, ids),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(17),
+                                ),
+                                tileColor: _dmCard,
+                                leading: const CircleAvatar(
+                                  child: Icon(Icons.groups_outlined),
+                                ),
+                                title: Text(
+                                  name,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                subtitle: Text(
+                                  '${ids.length} ${appText(context, 'members', 'ယောက်')} · '
+                                  '${data['lastMessage'] ?? ''}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(color: Colors.white54),
+                                ),
+                                trailing: const Icon(
+                                  Icons.chevron_right,
+                                  color: Colors.white38,
                                 ),
                               ),
-                              subtitle: Text(
-                                profile == null
-                                    ? appText(
-                                        context,
-                                        'Loading profile…',
-                                        'အကောင့်အချက်အလက် ဖတ်နေသည်…',
-                                      )
-                                    : '@${profile.username} · $preview',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(color: Colors.white54),
-                              ),
-                              trailing: const Icon(
-                                Icons.chevron_right,
-                                color: Colors.white38,
-                              ),
-                            ),
+                            );
+                          }
+                          if (otherIds.isEmpty) return const SizedBox.shrink();
+                          final otherUid = otherIds.first;
+
+                          return FutureBuilder<PublicProfile?>(
+                            future: _service.getPublicProfile(otherUid),
+                            builder: (context, profileSnapshot) {
+                              final profile = profileSnapshot.data;
+                              final data = chat.data();
+                              final preview =
+                                  (data['lastMessage'] as String?) ??
+                                  appText(
+                                    context,
+                                    'Start a conversation',
+                                    'စကားဝိုင်းကို စတင်ပါ',
+                                  );
+                              final displayName =
+                                  profile?.displayName ??
+                                  appText(context, 'User', 'အသုံးပြုသူ');
+
+                              return InkWell(
+                                onLongPress: () =>
+                                    _showDeleteMenu(chat.id, displayName),
+                                borderRadius: BorderRadius.circular(17),
+                                child: ListTile(
+                                  onTap: profile == null
+                                      ? null
+                                      : () => _openExistingChat(chat, profile),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(17),
+                                  ),
+                                  tileColor: _dmCard,
+                                  leading: _Avatar(
+                                    name: profile?.displayName ?? '?',
+                                    imageUrl: profile?.photoUrl,
+                                    // 👇 isOnline ကို ဒီနေရာမှာ ထည့်ပါ
+                                    isOnline: profile?.isOnline ?? false,
+                                  ),
+                                  title: Text(
+                                    displayName,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  subtitle: Text(
+                                    profile == null
+                                        ? appText(
+                                            context,
+                                            'Loading profile…',
+                                            'အကောင့်အချက်အလက် ဖတ်နေသည်…',
+                                          )
+                                        : '@${profile.username} · $preview',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: Colors.white54,
+                                    ),
+                                  ),
+                                  trailing: const Icon(
+                                    Icons.chevron_right,
+                                    color: Colors.white38,
+                                  ),
+                                ),
+                              );
+                            },
                           );
                         },
                       );
@@ -429,6 +534,65 @@ class _DmInboxPageState extends State<DmInboxPage> {
         ),
       ),
     );
+  }
+
+  Future<void> _openExistingChat(
+    QueryDocumentSnapshot<Map<String, dynamic>> chat,
+    PublicProfile profile,
+  ) async {
+    if (_openingChat) return;
+    setState(() => _openingChat = true);
+    try {
+      if (!mounted) return;
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => ChatScreen(
+            chatId: chat.id,
+            otherUserName: profile.displayName,
+            otherUid: profile.uid,
+            otherUserPhoto: profile.photoUrl ?? '',
+          ),
+        ),
+      );
+      if (mounted) {
+        setState(() {
+          _blockedPeersFuture = _loadBlockedPeers();
+        });
+      }
+    } catch (error) {
+      if (mounted) _showMessage('Chat ဖွင့်မရပါ။ $error');
+    } finally {
+      if (mounted) setState(() => _openingChat = false);
+    }
+  }
+
+  Future<void> _openExistingGroup(
+    QueryDocumentSnapshot<Map<String, dynamic>> chat,
+    List<String> participantIds,
+  ) async {
+    if (_openingChat) return;
+    setState(() => _openingChat = true);
+    final name =
+        (chat.data()['groupName'] as String?) ??
+        appText(context, 'Group chat', 'Group စကားဝိုင်း');
+    try {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => ChatScreen(
+            chatId: chat.id,
+            otherUid: '',
+            otherUserName: name,
+            otherUserPhoto: '',
+            isGroupChat: true,
+            groupParticipantIds: participantIds,
+          ),
+        ),
+      );
+    } catch (error) {
+      if (mounted) _showMessage('Group chat ဖွင့်မရပါ။ $error');
+    } finally {
+      if (mounted) setState(() => _openingChat = false);
+    }
   }
 }
 
@@ -536,7 +700,7 @@ class _Avatar extends StatelessWidget {
             height: 14,
             decoration: BoxDecoration(
               // isOnline ဖြစ်ရင် အစိမ်းရောင်၊ မဟုတ်ရင် အမဲ/အမှောင်ရောင်
-              color: isOnline ? appGreen : const Color(0xFF4B5563),
+              color: isOnline ? appGreen : const Color(0xFF4B4B4B),
               shape: BoxShape.circle,
               border: Border.all(color: _dmBackground, width: 2),
             ),

@@ -50,6 +50,7 @@ dependencies:
   firebase_messaging: ^17.0.1 # FCM အတွက်
   flutter_local_notifications: ^18.0.1 # Foreground မှာ Notification ပြဖို့
   share_plus: ^13.3.1
+  image_cropper: ^14.0.0
   
   
 

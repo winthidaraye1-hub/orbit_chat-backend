@@ -11,8 +11,32 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:orbit_chat/auth_page.dart';
 import 'package:orbit_chat/app_language.dart';
+import 'package:orbit_chat/app_theme.dart';
 
 void main() {
+  test('post text colors remain readable without a color fill', () {
+    final names = postTextColorSwatches.keys;
+    for (final brightness in Brightness.values) {
+      final background = brightness == Brightness.dark
+          ? Colors.black
+          : Colors.white;
+      for (final name in names) {
+        final foreground = postComposerTextColorFor(
+          name,
+          brightness,
+        ).computeLuminance();
+        final backgroundLuminance = background.computeLuminance();
+        final lighter = foreground > backgroundLuminance
+            ? foreground
+            : backgroundLuminance;
+        final darker = foreground > backgroundLuminance
+            ? backgroundLuminance
+            : foreground;
+        expect((lighter + 0.05) / (darker + 0.05), greaterThanOrEqualTo(4.5));
+      }
+    }
+  });
+
   testWidgets('shows signup form and switches to login', (
     WidgetTester tester,
   ) async {

@@ -55,10 +55,12 @@ builds.
 
 ## R2 media uploads
 
-The backend creates short-lived, Firebase-authenticated upload URLs for R2.
-Keep the R2 credentials in `backend/.env` for local development and in the
-backend host's environment settings for deployment; never put them in Flutter
-configuration or commit them to source control.
+Flutter streams media to the Firebase-authenticated Render endpoint
+`PUT /api/storage/upload`; Render then stores it in R2. Post and chat metadata
+continue to use the existing Firestore collections. Keep the R2 credentials in
+`backend/.env` for local development and in the backend host's environment
+settings for deployment; never put them in Flutter configuration or commit
+them to source control.
 
 Configure these backend variables:
 
@@ -70,28 +72,34 @@ R2_BUCKET_NAME=...
 R2_PUBLIC_BASE_URL=https://your-public-r2-host
 ```
 
-Enable public reads for the bucket and configure its CORS policy if uploading
-from Flutter Web. Allow `PUT` from the app's origin with the `Content-Type`
-and `Cache-Control` request headers. Restart/redeploy the backend after setting
-the variables. Existing Cloudinary media URLs remain valid; only new uploads
-use R2.
+Enable public reads for the bucket. Uploads pass through Render, so direct
+browser-to-R2 upload CORS configuration is not required. Restart/redeploy the
+backend after setting the variables. Existing Cloudinary media URLs remain
+valid; only new uploads use R2.
 
-For Flutter Web, an example bucket CORS policy is:
+The home feed initially listens to the newest 10 posts, then fetches additional
+pages of 10 with Firestore cursor pagination as the user scrolls. Its
+`createdAt` ordering uses Firestore's default single-field index.
 
-```json
-[
-  {
-    "AllowedOrigins": ["https://your-web-app.example"],
-    "AllowedMethods": ["PUT", "GET", "HEAD"],
-    "AllowedHeaders": ["Content-Type", "Cache-Control"],
-    "ExposeHeaders": ["ETag"],
-    "MaxAgeSeconds": 3600
-  }
-]
-```
+## Profile images, friends, and chats
 
-Replace the example origin with the actual web app origin. Native Android and
-iOS uploads do not require browser CORS.
+Profile image URLs are saved through the authenticated backend so the app
+doesn't depend on client-side Firestore write permissions. Chat creation,
+block checks, message sending, and read receipts also use authenticated
+backend endpoints.
+Post deletion uses an authenticated backend endpoint to remove the post and
+its nested comments and reactions without a client-side batch-size limit.
+Redeploy `backend/server.js` after changing these routes, then rebuild and
+install the Flutter app. Both the backend and app must be updated for profile
+image changes, friend requests, and messaging to work.
+For Render, set the service root directory to `backend` and use `npm start`.
+If the app reports that an API route is missing, verify that this service has
+deployed the latest `backend/server.js`; the app does not fall back to
+permission-restricted Firestore writes for chat operations.
+
+Groups can be created from the Groups tab with existing friends. The app uses
+`POST /api/chats/group` to verify memberships and create the group chat; group
+messages use the authenticated chat message endpoint.
 
 Both people must be signed in and have the chat open to receive an incoming
 call. Camera and microphone permission prompts are shown when needed.

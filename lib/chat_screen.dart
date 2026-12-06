@@ -14,9 +14,11 @@ import 'package:agora_rtc_engine/agora_rtc_engine.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import 'ai_chat_page.dart';
+import 'app_language.dart';
 import 'app_theme.dart';
 import 'backend_config.dart';
 import 'media_upload_service.dart';
+import 'dm_service.dart';
 
 bool _canTransitionCallStatus(Object? currentStatus, String nextStatus) {
   if (nextStatus == 'connecting' || nextStatus == 'rejected') {
@@ -36,6 +38,8 @@ class ChatScreen extends StatefulWidget {
   final String otherUserName;
   final String otherUserPhoto;
   final String otherUid;
+  final bool isGroupChat;
+  final List<String> groupParticipantIds;
 
   const ChatScreen({
     super.key,
@@ -43,6 +47,8 @@ class ChatScreen extends StatefulWidget {
     required this.otherUid,
     required this.otherUserName,
     required this.otherUserPhoto,
+    this.isGroupChat = false,
+    this.groupParticipantIds = const [],
   });
 
   @override
@@ -51,14 +57,23 @@ class ChatScreen extends StatefulWidget {
 
 class _ChatScreenState extends State<ChatScreen> {
   final TextEditingController _messageController = TextEditingController();
+  final DmService _dmService = DmService();
   final String currentUid = FirebaseAuth.instance.currentUser!.uid;
   bool _isUploading = false;
+  bool _checkingBlockStatus = true;
+  bool _refreshingBlockStatus = false;
+  bool _chatListenersStarted = false;
+  bool _isBlocked = false;
+  Object? _blockStatusError;
+  Timer? _blockStatusTimer;
   StreamSubscription<QuerySnapshot<Map<String, dynamic>>>?
   _unreadMessagesSubscription;
   final Set<String> _seenUpdatesInFlight = <String>{};
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _chatSubscription;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>?
   _otherUserSubscription;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>?
+  _onlineStatusSubscription;
   String? _handledIncomingCallId;
 
   // Reply အတွက်
@@ -99,10 +114,17 @@ class _ChatScreenState extends State<ChatScreen> {
         });
       }
     });
-    _listenForIncomingCalls();
-    _listenForUnreadMessages();
-    _listenToTypingStatus();
-    _listenToOnlineStatus();
+    if (widget.isGroupChat) {
+      _checkingBlockStatus = false;
+      _chatListenersStarted = true;
+      _listenForUnreadMessages();
+    } else {
+      _refreshBlockStatus();
+      _blockStatusTimer = Timer.periodic(
+        const Duration(seconds: 10),
+        (_) => _refreshBlockStatus(),
+      );
+    }
   }
 
   @override
@@ -110,6 +132,8 @@ class _ChatScreenState extends State<ChatScreen> {
     _unreadMessagesSubscription?.cancel();
     _chatSubscription?.cancel();
     _otherUserSubscription?.cancel();
+    _onlineStatusSubscription?.cancel();
+    _blockStatusTimer?.cancel();
     _typingTimer?.cancel();
     _messageController.dispose();
     _audioRecorder.dispose();
@@ -117,8 +141,96 @@ class _ChatScreenState extends State<ChatScreen> {
     super.dispose();
   }
 
+  Future<void> _refreshBlockStatus() async {
+    if (widget.isGroupChat) return;
+    if (_refreshingBlockStatus) return;
+    _refreshingBlockStatus = true;
+    try {
+      final isBlocked = await _dmService.isChatBlocked(widget.chatId);
+      if (!mounted) return;
+      setState(() {
+        _checkingBlockStatus = false;
+        _isBlocked = isBlocked;
+        _blockStatusError = null;
+      });
+      if (isBlocked) {
+        _stopChatListeners();
+      } else if (!_chatListenersStarted) {
+        _listenForIncomingCalls();
+        _listenForUnreadMessages();
+        _listenToTypingStatus();
+        _listenToOnlineStatus();
+        _chatListenersStarted = true;
+      }
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _checkingBlockStatus = false;
+        _blockStatusError = error;
+      });
+      _stopChatListeners();
+      _listenForUnreadMessages();
+    } finally {
+      _refreshingBlockStatus = false;
+    }
+  }
+
+  void _stopChatListeners() {
+    _chatSubscription?.cancel();
+    _unreadMessagesSubscription?.cancel();
+    _otherUserSubscription?.cancel();
+    _onlineStatusSubscription?.cancel();
+    _chatSubscription = null;
+    _unreadMessagesSubscription = null;
+    _otherUserSubscription = null;
+    _onlineStatusSubscription = null;
+    _chatListenersStarted = false;
+  }
+
+  Future<bool> _ensureNotBlocked({
+    bool allowWhenStatusUnavailable = false,
+  }) async {
+    if (widget.isGroupChat) return true;
+    try {
+      final isBlocked = await _dmService.isChatBlocked(widget.chatId);
+      if (!mounted) return false;
+      setState(() {
+        _checkingBlockStatus = false;
+        _isBlocked = isBlocked;
+        _blockStatusError = null;
+      });
+      if (isBlocked) {
+        _stopChatListeners();
+        _showNotice('Block အခြေအနေကြောင့် ဆက်သွယ်၍ မရပါ။', colorRed);
+        return false;
+      }
+      if (!_chatListenersStarted) {
+        _listenForIncomingCalls();
+        _listenForUnreadMessages();
+        _listenToTypingStatus();
+        _listenToOnlineStatus();
+        _chatListenersStarted = true;
+      }
+      return true;
+    } catch (error) {
+      if (mounted) {
+        setState(() => _blockStatusError = error);
+        _stopChatListeners();
+        _listenForUnreadMessages();
+        _showNotice(
+          allowWhenStatusUnavailable
+              ? 'Block အခြေအနေ စစ်မရပါ။ Server မှာ စစ်ဆေးပြီး စာပို့ကြည့်ပါမည်။'
+              : 'Block အခြေအနေ စစ်မရပါ။ $error',
+          allowWhenStatusUnavailable ? colorYellow : colorRed,
+        );
+      }
+      return allowWhenStatusUnavailable;
+    }
+  }
+
   // ---- စာတွေကို ဖတ်ပြီးကြောင်း Update လုပ်တဲ့ Function ----
   void _listenForUnreadMessages() {
+    _unreadMessagesSubscription?.cancel();
     _unreadMessagesSubscription = FirebaseFirestore.instance
         .collection('chats')
         .doc(widget.chatId)
@@ -130,19 +242,17 @@ class _ChatScreenState extends State<ChatScreen> {
             final unreadMessages = snapshot.docs.where((doc) {
               return doc.data()['senderId'] != currentUid &&
                   !_seenUpdatesInFlight.contains(doc.id);
-            }).toList();
+            }).take(450).toList();
             if (unreadMessages.isEmpty) return;
 
-            final batch = FirebaseFirestore.instance.batch();
+            final messageIds = unreadMessages
+                .map((message) => message.id)
+                .toList();
             for (final message in unreadMessages) {
               _seenUpdatesInFlight.add(message.id);
-              batch.update(message.reference, {'seen': true});
             }
             unawaited(
-              _commitSeenUpdates(
-                batch,
-                unreadMessages.map((message) => message.id).toList(),
-              ),
+              _commitSeenUpdates(messageIds),
             );
           },
           onError: (Object error) {
@@ -153,12 +263,9 @@ class _ChatScreenState extends State<ChatScreen> {
         );
   }
 
-  Future<void> _commitSeenUpdates(
-    WriteBatch batch,
-    List<String> messageIds,
-  ) async {
+  Future<void> _commitSeenUpdates(List<String> messageIds) async {
     try {
-      await batch.commit();
+      await _dmService.markMessagesSeen(widget.chatId, messageIds);
     } catch (error) {
       if (mounted) {
         _showNotice('Seen အခြေအနေ သိမ်းမရပါ။ $error', colorRed);
@@ -184,7 +291,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   // ---- တစ်ဖက်လူ အွန်လိုင်းရှိမရှိ စောင့်ကြည့်မယ် ----
   void _listenToOnlineStatus() {
-    FirebaseFirestore.instance
+    _onlineStatusSubscription = FirebaseFirestore.instance
         .collection('users')
         .doc(widget.otherUid)
         .snapshots()
@@ -245,28 +352,8 @@ class _ChatScreenState extends State<ChatScreen> {
   }) async {
     if ((text == null || text.trim().isEmpty) && mediaUrl == null) return;
 
-    final chatRef = FirebaseFirestore.instance
-        .collection('chats')
-        .doc(widget.chatId);
-    final messageRef = chatRef.collection('messages').doc();
-
-    String lastMsgText = text?.trim() ?? '';
-    if (mediaType == 'image') lastMsgText = '📷 ဓာတ်ပုံ';
-    if (mediaType == 'video') lastMsgText = '🎥 ဗီဒီယို';
-    if (mediaType == 'audio') lastMsgText = '🎤 အသံဖိုင်';
-
     final pendingReplyId = _replyToMessageId;
     final pendingReplyText = _replyToText;
-    final messageData = {
-      'senderId': currentUid,
-      'text': text?.trim() ?? '',
-      'mediaUrl': mediaUrl,
-      'mediaType': mediaType,
-      'seen': false,
-      'createdAt': FieldValue.serverTimestamp(),
-      if (pendingReplyId != null) 'replyToId': pendingReplyId,
-      if (pendingReplyText != null) 'replyToText': pendingReplyText,
-    };
 
     final clearDraft = text != null && text.trim().isNotEmpty;
     final draftBeforeSend = _messageController.text;
@@ -279,16 +366,15 @@ class _ChatScreenState extends State<ChatScreen> {
       });
     }
 
-    final batch = FirebaseFirestore.instance.batch();
-    batch.set(messageRef, messageData);
-    batch.update(chatRef, {
-      'lastMessage': lastMsgText,
-      'lastSenderId': currentUid,
-      'lastMessageAt': FieldValue.serverTimestamp(),
-    });
-
     try {
-      await batch.commit();
+      await _dmService.sendChatMessage(
+        widget.chatId,
+        text: text?.trim() ?? '',
+        mediaUrl: mediaUrl,
+        mediaType: mediaType,
+        replyToId: pendingReplyId,
+        replyToText: pendingReplyText,
+      );
       if (!clearDraft && mounted) {
         setState(() {
           _replyToMessageId = null;
@@ -297,7 +383,12 @@ class _ChatScreenState extends State<ChatScreen> {
       }
 
       if (text != null && text.trim().isNotEmpty) {
-        _sendNotificationToOther(widget.otherUid, text.trim());
+        final recipients = widget.isGroupChat
+            ? widget.groupParticipantIds.where((uid) => uid != currentUid)
+            : <String>[widget.otherUid];
+        for (final recipientId in recipients) {
+          unawaited(_sendNotificationToOther(recipientId, text.trim()));
+        }
       }
     } catch (error) {
       if (clearDraft &&
@@ -346,6 +437,7 @@ class _ChatScreenState extends State<ChatScreen> {
   // ---- မီဒီယာ တင်ခြင်း (R2) ----
   Future<void> _uploadMedia(String filePath, String type) async {
     try {
+      if (!await _ensureNotBlocked(allowWhenStatusUnavailable: true)) return;
       setState(() => _isUploading = true);
       final url = await MediaUploadService.upload(
         XFile(filePath),
@@ -384,6 +476,7 @@ class _ChatScreenState extends State<ChatScreen> {
   // ---- အသံဖမ်းခြင်း ----
   Future<void> _startRecording() async {
     try {
+      if (!await _ensureNotBlocked(allowWhenStatusUnavailable: true)) return;
       if (await _audioRecorder.hasPermission()) {
         final dir = await getTemporaryDirectory();
         _recordPath =
@@ -430,6 +523,7 @@ class _ChatScreenState extends State<ChatScreen> {
   Future<void> _startVideoCall() => _startCall(isVideo: true);
 
   Future<void> _startCall({required bool isVideo}) async {
+    if (!await _ensureNotBlocked()) return;
     if (!await _requestCallPermissions(isVideo: isVideo)) return;
 
     final chatRef = FirebaseFirestore.instance
@@ -520,6 +614,8 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _handleIncomingCall(Map<String, dynamic> call) async {
+    if (!await _ensureNotBlocked()) return;
+    if (!mounted) return;
     final callId = call['callId'] as String;
     final isVideo = call['isVideo'] == true;
     final callerName = call['callerName'] as String? ?? widget.otherUserName;
@@ -590,6 +686,7 @@ class _ChatScreenState extends State<ChatScreen> {
       MaterialPageRoute<void>(
         builder: (_) => AgoraCallScreen(
           chatId: widget.chatId,
+          otherUid: widget.otherUid,
           callId: callId,
           channelName: channelName,
           isVideo: isVideo,
@@ -766,10 +863,13 @@ class _ChatScreenState extends State<ChatScreen> {
           children: [
             CircleAvatar(
               radius: 20,
-              backgroundImage: widget.otherUserPhoto.isNotEmpty
+              backgroundImage:
+                  !widget.isGroupChat && widget.otherUserPhoto.isNotEmpty
                   ? NetworkImage(widget.otherUserPhoto)
                   : null,
-              child: widget.otherUserPhoto.isEmpty
+              child: widget.isGroupChat
+                  ? const Icon(Icons.groups_outlined)
+                  : widget.otherUserPhoto.isEmpty
                   ? Text(
                       widget.otherUserName[0],
                       style: TextStyle(color: colorYellow),
@@ -790,7 +890,12 @@ class _ChatScreenState extends State<ChatScreen> {
                       fontWeight: FontWeight.bold,
                     ),
                   ),
-                  if (_isOtherUserTyping)
+                  if (widget.isGroupChat)
+                    Text(
+                      '${widget.groupParticipantIds.length} ${appText(context, 'members', 'ယောက်')}',
+                      style: TextStyle(color: secondaryTextColor, fontSize: 12),
+                    )
+                  else if (_isOtherUserTyping)
                     Text(
                       'စာရိုက်နေသည်...',
                       style: TextStyle(color: colorGreen, fontSize: 12),
@@ -811,343 +916,450 @@ class _ChatScreenState extends State<ChatScreen> {
           ],
         ),
         actions: [
-          IconButton(
-            tooltip: 'Voice Call',
-            icon: Icon(Icons.call, color: colorYellow),
-            onPressed: _startAudioCall,
-          ),
+          if (!widget.isGroupChat)
+            IconButton(
+              tooltip: 'Voice Call',
+              icon: Icon(Icons.call, color: textColor),
+              onPressed:
+                  _checkingBlockStatus ||
+                      _isBlocked ||
+                      _blockStatusError != null
+                  ? null
+                  : _startAudioCall,
+            ),
           IconButton(
             tooltip: 'Suka AI Agent',
-            icon: Icon(Icons.auto_awesome, color: colorYellow),
+            icon: Icon(Icons.auto_awesome, color: textColor),
             onPressed: () {
               Navigator.of(context).push(
                 MaterialPageRoute<void>(builder: (_) => const AiChatPage()),
               );
             },
           ),
-          IconButton(
-            tooltip: 'Video Call',
-            icon: Icon(Icons.videocam, color: colorGreen),
-            onPressed: _startVideoCall,
-          ),
+          if (!widget.isGroupChat)
+            IconButton(
+              tooltip: 'Video Call',
+              icon: Icon(Icons.videocam, color: textColor),
+              onPressed:
+                  _checkingBlockStatus ||
+                      _isBlocked ||
+                      _blockStatusError != null
+                  ? null
+                  : _startVideoCall,
+            ),
         ],
       ),
-      body: Column(
-        children: [
-          Expanded(
-            child: StreamBuilder<QuerySnapshot>(
-              stream: FirebaseFirestore.instance
-                  .collection('chats')
-                  .doc(widget.chatId)
-                  .collection('messages')
-                  .orderBy('createdAt', descending: true)
-                  .snapshots(),
-              builder: (context, snapshot) {
-                if (!snapshot.hasData) {
-                  return Center(
-                    child: CircularProgressIndicator(color: colorYellow),
-                  );
-                }
-                final messages = snapshot.data!.docs;
-
-                return ListView.builder(
-                  reverse: true,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 16,
-                  ),
-                  itemCount: messages.length,
-                  itemBuilder: (context, index) {
-                    final data = messages[index].data() as Map<String, dynamic>;
-                    final messageId = messages[index].id;
-                    final isMe = data['senderId'] == currentUid;
-                    final type = data['mediaType'];
-                    final mediaUrl = data['mediaUrl'];
-                    final reactions =
-                        (data['reactions'] as Map<String, dynamic>?) ?? {};
-
-                    return Align(
-                      alignment: isMe
-                          ? Alignment.centerRight
-                          : Alignment.centerLeft,
-                      child: GestureDetector(
-                        onLongPress: () {
-                          _showMessageOptions(
-                            context,
-                            messageId,
-                            data['text'] ?? '',
-                          );
+      body: _checkingBlockStatus && !widget.isGroupChat
+          ? const Center(child: CircularProgressIndicator())
+          : _isBlocked
+          ? const Center(
+              child: Padding(
+                padding: EdgeInsets.all(24),
+                child: Text(
+                  'Block အခြေအနေကြောင့် ဒီစကားဝိုင်းကို အသုံးမပြုနိုင်ပါ။',
+                  textAlign: TextAlign.center,
+                ),
+              ),
+            )
+          : Column(
+              children: [
+                if (_blockStatusError != null && !widget.isGroupChat)
+                  MaterialBanner(
+                    content: const Text(
+                      'Block အခြေအနေကို စစ်မရသေးပါ။ စာပို့မှုကို server က စစ်ဆေးပေးမည်ဖြစ်ပြီး ဖုန်းခေါ်ဆိုမှုကို ယာယီပိတ်ထားပါသည်။',
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () {
+                          setState(() {
+                            _checkingBlockStatus = true;
+                            _blockStatusError = null;
+                          });
+                          _refreshBlockStatus();
                         },
-                        child: Stack(
-                          clipBehavior: Clip.none,
-                          children: [
-                            Container(
-                              margin: const EdgeInsets.only(bottom: 10),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 8,
-                              ),
-                              constraints: BoxConstraints(
-                                maxWidth:
-                                    MediaQuery.of(context).size.width * 0.75,
-                              ),
-                              decoration: BoxDecoration(
-                                color: isMe ? myMessageColor : cardColor,
-                                borderRadius: BorderRadius.only(
-                                  topLeft: const Radius.circular(16),
-                                  topRight: const Radius.circular(16),
-                                  bottomLeft: Radius.circular(isMe ? 16 : 4),
-                                  bottomRight: Radius.circular(isMe ? 4 : 16),
-                                ),
-                                border: Border.all(
-                                  color: isMe
-                                      ? colorGreen.withOpacity(0.3)
-                                      : Colors.white12,
-                                ),
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
+                        child: const Text('ပြန်စမ်းရန်'),
+                      ),
+                    ],
+                  ),
+                Expanded(
+                  child: StreamBuilder<QuerySnapshot>(
+                    stream: FirebaseFirestore.instance
+                        .collection('chats')
+                        .doc(widget.chatId)
+                        .collection('messages')
+                        .orderBy('createdAt', descending: true)
+                        .snapshots(),
+                    builder: (context, snapshot) {
+                      if (snapshot.hasError) {
+                        return Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(24),
+                            child: Text(
+                              'စာများ ဖတ်မရပါ။ ${snapshot.error}',
+                              textAlign: TextAlign.center,
+                            ),
+                          ),
+                        );
+                      }
+                      if (!snapshot.hasData) {
+                        return Center(
+                          child: CircularProgressIndicator(color: colorYellow),
+                        );
+                      }
+                      final messages = snapshot.data!.docs;
+
+                      return ListView.builder(
+                        reverse: true,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 16,
+                        ),
+                        itemCount: messages.length,
+                        itemBuilder: (context, index) {
+                          final data =
+                              messages[index].data() as Map<String, dynamic>;
+                          final messageId = messages[index].id;
+                          final isMe = data['senderId'] == currentUid;
+                          final type = data['mediaType'];
+                          final mediaUrl = data['mediaUrl'];
+                          final reactions =
+                              (data['reactions'] as Map<String, dynamic>?) ??
+                              {};
+
+                          return Align(
+                            alignment: isMe
+                                ? Alignment.centerRight
+                                : Alignment.centerLeft,
+                            child: GestureDetector(
+                              onLongPress: () {
+                                _showMessageOptions(
+                                  context,
+                                  messageId,
+                                  data['text'] ?? '',
+                                );
+                              },
+                              child: Stack(
+                                clipBehavior: Clip.none,
                                 children: [
-                                  if (data['replyToText'] != null)
-                                    Container(
-                                      padding: const EdgeInsets.all(6),
-                                      margin: const EdgeInsets.only(bottom: 4),
-                                      decoration: BoxDecoration(
-                                        color: Colors.black26,
-                                        borderRadius: BorderRadius.circular(8),
-                                        border: Border(
-                                          left: BorderSide(
-                                            color: colorGreen,
-                                            width: 3,
-                                          ),
+                                  Container(
+                                    margin: const EdgeInsets.only(bottom: 10),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 8,
+                                    ),
+                                    constraints: BoxConstraints(
+                                      maxWidth:
+                                          MediaQuery.of(context).size.width *
+                                          0.75,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: isMe ? myMessageColor : cardColor,
+                                      borderRadius: BorderRadius.only(
+                                        topLeft: const Radius.circular(16),
+                                        topRight: const Radius.circular(16),
+                                        bottomLeft: Radius.circular(
+                                          isMe ? 16 : 4,
+                                        ),
+                                        bottomRight: Radius.circular(
+                                          isMe ? 4 : 16,
                                         ),
                                       ),
-                                      child: Text(
-                                        data['replyToText'],
-                                        maxLines: 2,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          color: secondaryTextColor,
-                                          fontSize: 12,
-                                        ),
+                                      border: Border.all(
+                                        color: isMe
+                                            ? colorGreen.withOpacity(0.3)
+                                            : Colors.white12,
                                       ),
                                     ),
-                                  if (type == 'image' && mediaUrl != null)
-                                    GestureDetector(
-                                      onTap: () {
-                                        Navigator.push(
-                                          context,
-                                          MaterialPageRoute(
-                                            builder: (_) => FullScreenImage(
-                                              imageUrl: mediaUrl,
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        if (widget.isGroupChat &&
+                                            !isMe &&
+                                            data['senderName'] is String)
+                                          Padding(
+                                            padding: const EdgeInsets.only(
+                                              bottom: 4,
+                                            ),
+                                            child: Text(
+                                              data['senderName'] as String,
+                                              style: TextStyle(
+                                                color: colorYellow,
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.w600,
+                                              ),
                                             ),
                                           ),
-                                        );
-                                      },
-                                      child: ClipRRect(
-                                        borderRadius: BorderRadius.circular(12),
-                                        child: Image.network(
-                                          mediaUrl,
-                                          width: 200,
-                                          fit: BoxFit.cover,
+                                        if (data['replyToText'] != null)
+                                          Container(
+                                            padding: const EdgeInsets.all(6),
+                                            margin: const EdgeInsets.only(
+                                              bottom: 4,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: Colors.black26,
+                                              borderRadius:
+                                                  BorderRadius.circular(8),
+                                              border: Border(
+                                                left: BorderSide(
+                                                  color: colorGreen,
+                                                  width: 3,
+                                                ),
+                                              ),
+                                            ),
+                                            child: Text(
+                                              data['replyToText'],
+                                              maxLines: 2,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                color: secondaryTextColor,
+                                                fontSize: 12,
+                                              ),
+                                            ),
+                                          ),
+                                        if (type == 'image' && mediaUrl != null)
+                                          GestureDetector(
+                                            onTap: () {
+                                              Navigator.push(
+                                                context,
+                                                MaterialPageRoute(
+                                                  builder: (_) =>
+                                                      FullScreenImage(
+                                                        imageUrl: mediaUrl,
+                                                      ),
+                                                ),
+                                              );
+                                            },
+                                            child: ClipRRect(
+                                              borderRadius:
+                                                  BorderRadius.circular(12),
+                                              child: Image.network(
+                                                mediaUrl,
+                                                width: 200,
+                                                fit: BoxFit.cover,
+                                              ),
+                                            ),
+                                          ),
+                                        if (type == 'video' && mediaUrl != null)
+                                          _VideoMessage(url: mediaUrl),
+                                        if (type == 'audio' && mediaUrl != null)
+                                          _AudioMessage(
+                                            url: mediaUrl,
+                                            color: colorYellow,
+                                          ),
+                                        if (data['text'] != null &&
+                                            data['text'].toString().isNotEmpty)
+                                          Padding(
+                                            padding: const EdgeInsets.only(
+                                              top: 4.0,
+                                            ),
+                                            child: Text(
+                                              data['text'],
+                                              style: TextStyle(
+                                                color: textColor,
+                                                fontSize: 14,
+                                              ),
+                                            ),
+                                          ),
+                                        if (isMe)
+                                          Padding(
+                                            padding: const EdgeInsets.only(
+                                              top: 4,
+                                            ),
+                                            child: Text(
+                                              data['seen'] == true
+                                                  ? 'Seen'
+                                                  : 'Delivered',
+                                              style: TextStyle(
+                                                color: secondaryTextColor,
+                                                fontSize: 10,
+                                              ),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                  if (reactions.isNotEmpty)
+                                    Positioned(
+                                      bottom: 0,
+                                      right: isMe ? null : 0,
+                                      left: isMe ? 0 : null,
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 2,
                                         ),
-                                      ),
-                                    ),
-                                  if (type == 'video' && mediaUrl != null)
-                                    _VideoMessage(url: mediaUrl),
-                                  if (type == 'audio' && mediaUrl != null)
-                                    _AudioMessage(
-                                      url: mediaUrl,
-                                      color: colorYellow,
-                                    ),
-                                  if (data['text'] != null &&
-                                      data['text'].toString().isNotEmpty)
-                                    Padding(
-                                      padding: const EdgeInsets.only(top: 4.0),
-                                      child: Text(
-                                        data['text'],
-                                        style: TextStyle(
-                                          color: textColor,
-                                          fontSize: 14,
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFF1E1E1E),
+                                          borderRadius: BorderRadius.circular(
+                                            10,
+                                          ),
+                                          border: Border.all(
+                                            color: Colors.black54,
+                                          ),
                                         ),
-                                      ),
-                                    ),
-                                  if (isMe)
-                                    Padding(
-                                      padding: const EdgeInsets.only(top: 4),
-                                      child: Text(
-                                        data['seen'] == true
-                                            ? 'Seen'
-                                            : 'Delivered',
-                                        style: TextStyle(
-                                          color: secondaryTextColor,
-                                          fontSize: 10,
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: reactions.values.map((
+                                            emoji,
+                                          ) {
+                                            return Text(
+                                              emoji,
+                                              style: const TextStyle(
+                                                fontSize: 12,
+                                              ),
+                                            );
+                                          }).toList(),
                                         ),
                                       ),
                                     ),
                                 ],
                               ),
                             ),
-                            if (reactions.isNotEmpty)
-                              Positioned(
-                                bottom: 0,
-                                right: isMe ? null : 0,
-                                left: isMe ? 0 : null,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 6,
-                                    vertical: 2,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: const Color(0xFF1E1E2C),
-                                    borderRadius: BorderRadius.circular(10),
-                                    border: Border.all(color: Colors.black54),
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: reactions.values.map((emoji) {
-                                      return Text(
-                                        emoji,
-                                        style: const TextStyle(fontSize: 12),
-                                      );
-                                    }).toList(),
-                                  ),
-                                ),
+                          );
+                        },
+                      );
+                    },
+                  ),
+                ),
+                if (_isUploading)
+                  LinearProgressIndicator(
+                    color: colorYellow,
+                    backgroundColor: cardColor,
+                  ),
+
+                if (_replyToMessageId != null)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    color: cardColor,
+                    child: Row(
+                      children: [
+                        Icon(Icons.reply, color: secondaryTextColor, size: 20),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _replyToText ?? '',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(color: secondaryTextColor),
+                          ),
+                        ),
+                        IconButton(
+                          icon: Icon(
+                            Icons.close,
+                            color: secondaryTextColor,
+                            size: 20,
+                          ),
+                          onPressed: () {
+                            setState(() {
+                              _replyToMessageId = null;
+                              _replyToText = null;
+                            });
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+
+                SafeArea(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    color: cardColor,
+                    child: Row(
+                      children: [
+                        PopupMenuButton<String>(
+                          icon: Icon(Icons.attach_file, color: colorYellow),
+                          onSelected: (value) {
+                            if (value == 'image' || value == 'video') {
+                              _pickMedia(value);
+                            }
+                          },
+                          color: cardColor,
+                          itemBuilder: (context) => [
+                            PopupMenuItem(
+                              value: 'image',
+                              child: Text(
+                                'ဓာတ်ပုံ',
+                                style: TextStyle(color: textColor),
                               ),
+                            ),
+                            PopupMenuItem(
+                              value: 'video',
+                              child: Text(
+                                'ဗီဒီယို (၃ မိနစ်)',
+                                style: TextStyle(color: textColor),
+                              ),
+                            ),
                           ],
                         ),
-                      ),
-                    );
-                  },
-                );
-              },
-            ),
-          ),
-          if (_isUploading)
-            LinearProgressIndicator(
-              color: colorYellow,
-              backgroundColor: cardColor,
-            ),
-
-          if (_replyToMessageId != null)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              color: cardColor,
-              child: Row(
-                children: [
-                  Icon(Icons.reply, color: secondaryTextColor, size: 20),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      _replyToText ?? '',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: secondaryTextColor),
+                        Expanded(
+                          child: TextField(
+                            controller: _messageController,
+                            style: TextStyle(color: textColor, fontSize: 15),
+                            minLines: 1,
+                            maxLines: 5,
+                            onChanged: _onTextChanged,
+                            decoration: InputDecoration(
+                              hintText: 'မက်ဆေ့ချ် ရေးပါ...',
+                              hintStyle: TextStyle(
+                                color: secondaryTextColor.withValues(
+                                  alpha: 0.75,
+                                ),
+                              ),
+                              filled: true,
+                              fillColor: bgColor,
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(24),
+                                borderSide: BorderSide.none,
+                              ),
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 12,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        if (_messageController.text.trim().isEmpty)
+                          GestureDetector(
+                            onLongPress: _startRecording,
+                            onLongPressUp: _stopRecording,
+                            child: Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: _isRecording ? colorRed : colorYellow,
+                                shape: BoxShape.circle,
+                              ),
+                              child: Icon(
+                                _isRecording ? Icons.mic : Icons.mic_none,
+                                color: Colors.black,
+                              ),
+                            ),
+                          )
+                        else
+                          IconButton.filled(
+                            style: IconButton.styleFrom(
+                              backgroundColor: colorRed,
+                            ),
+                            onPressed: () =>
+                                _sendMessage(text: _messageController.text),
+                            icon: const Icon(
+                              Icons.send_rounded,
+                              color: Colors.white,
+                            ),
+                          ),
+                      ],
                     ),
                   ),
-                  IconButton(
-                    icon: Icon(
-                      Icons.close,
-                      color: secondaryTextColor,
-                      size: 20,
-                    ),
-                    onPressed: () {
-                      setState(() {
-                        _replyToMessageId = null;
-                        _replyToText = null;
-                      });
-                    },
-                  ),
-                ],
-              ),
+                ),
+              ],
             ),
-
-          SafeArea(
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              color: cardColor,
-              child: Row(
-                children: [
-                  PopupMenuButton<String>(
-                    icon: Icon(Icons.attach_file, color: colorYellow),
-                    onSelected: (value) {
-                      if (value == 'image' || value == 'video') {
-                        _pickMedia(value);
-                      }
-                    },
-                    color: cardColor,
-                    itemBuilder: (context) => [
-                      PopupMenuItem(
-                        value: 'image',
-                        child: Text(
-                          'ဓာတ်ပုံ',
-                          style: TextStyle(color: textColor),
-                        ),
-                      ),
-                      PopupMenuItem(
-                        value: 'video',
-                        child: Text(
-                          'ဗီဒီယို (၃ မိနစ်)',
-                          style: TextStyle(color: textColor),
-                        ),
-                      ),
-                    ],
-                  ),
-                  Expanded(
-                    child: TextField(
-                      controller: _messageController,
-                      style: TextStyle(color: textColor, fontSize: 15),
-                      minLines: 1,
-                      maxLines: 5,
-                      onChanged: _onTextChanged,
-                      decoration: InputDecoration(
-                        hintText: 'မက်ဆေ့ချ် ရေးပါ...',
-                        hintStyle: TextStyle(
-                          color: secondaryTextColor.withValues(alpha: 0.75),
-                        ),
-                        filled: true,
-                        fillColor: bgColor,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(24),
-                          borderSide: BorderSide.none,
-                        ),
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 12,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  if (_messageController.text.trim().isEmpty)
-                    GestureDetector(
-                      onLongPress: _startRecording,
-                      onLongPressUp: _stopRecording,
-                      child: Container(
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: _isRecording ? colorRed : colorYellow,
-                          shape: BoxShape.circle,
-                        ),
-                        child: Icon(
-                          _isRecording ? Icons.mic : Icons.mic_none,
-                          color: Colors.black,
-                        ),
-                      ),
-                    )
-                  else
-                    IconButton.filled(
-                      style: IconButton.styleFrom(backgroundColor: colorRed),
-                      onPressed: () =>
-                          _sendMessage(text: _messageController.text),
-                      icon: const Icon(Icons.send_rounded, color: Colors.white),
-                    ),
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
     );
   }
 }
@@ -1157,6 +1369,7 @@ class _ChatScreenState extends State<ChatScreen> {
 // ==========================================
 class AgoraCallScreen extends StatefulWidget {
   final String chatId;
+  final String otherUid;
   final String callId;
   final String channelName;
   final bool isVideo;
@@ -1165,6 +1378,7 @@ class AgoraCallScreen extends StatefulWidget {
   const AgoraCallScreen({
     super.key,
     required this.chatId,
+    required this.otherUid,
     required this.callId,
     required this.channelName,
     required this.isVideo,
@@ -1176,6 +1390,7 @@ class AgoraCallScreen extends StatefulWidget {
 }
 
 class _AgoraCallScreenState extends State<AgoraCallScreen> {
+  final DmService _dmService = DmService();
   RtcEngine? _engine;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _callSubscription;
   bool _isJoined = false;
@@ -1184,13 +1399,44 @@ class _AgoraCallScreenState extends State<AgoraCallScreen> {
   bool _isCameraOff = false;
   bool _isEnding = false;
   bool _setupFailed = false;
+  bool _checkingBlockStatus = false;
   String? _errorMessage;
+  Timer? _blockCheckTimer;
 
   @override
   void initState() {
     super.initState();
     _watchCallStatus();
+    _checkBlockStatus();
+    _blockCheckTimer = Timer.periodic(
+      const Duration(seconds: 10),
+      (_) => _checkBlockStatus(),
+    );
     _initAgora();
+  }
+
+  Future<void> _checkBlockStatus() async {
+    if (_checkingBlockStatus || _isEnding) return;
+    _checkingBlockStatus = true;
+    try {
+      final isBlocked = await _dmService.isChatBlocked(widget.chatId);
+      if (!mounted || _isEnding) return;
+      if (isBlocked) {
+        setState(() {
+          _errorMessage = 'Block အခြေအနေကြောင့် call ကို အဆုံးသတ်လိုက်ပါပြီ။';
+        });
+        await _endCall();
+      }
+    } catch (error) {
+      if (!mounted || _isEnding) return;
+      setState(() {
+        _errorMessage = 'Block အခြေအနေ စစ်မရပါ။ Call ကို အဆုံးသတ်လိုက်ပါပြီ။';
+      });
+      debugPrint('Call block status check failed: $error');
+      await _endCall();
+    } finally {
+      _checkingBlockStatus = false;
+    }
   }
 
   void _watchCallStatus() {
@@ -1255,6 +1501,7 @@ class _AgoraCallScreenState extends State<AgoraCallScreen> {
         throw StateError(message ?? 'Agora token ရယူ၍ မရပါ။');
       }
 
+      if (!mounted || _isEnding) return;
       if (responseData is! Map<String, dynamic> ||
           responseData['appId'] is! String ||
           (responseData['appId'] as String).isEmpty ||
@@ -1328,6 +1575,7 @@ class _AgoraCallScreenState extends State<AgoraCallScreen> {
 
   @override
   void dispose() {
+    _blockCheckTimer?.cancel();
     _callSubscription?.cancel();
     unawaited(_releaseEngine());
     super.dispose();

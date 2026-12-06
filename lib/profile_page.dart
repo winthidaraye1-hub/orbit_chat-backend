@@ -1,12 +1,19 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:image_cropper/image_cropper.dart';
 
 import 'app_theme.dart';
 import 'app_language.dart';
+import 'block_service.dart';
+import 'blocked_users_page.dart';
 import 'friend_service.dart';
 import 'media_upload_service.dart';
+import 'dm_service.dart';
+import 'chat_screen.dart';
+import 'group_screen_page.dart';
 
 class _ProfileFriendsData {
   const _ProfileFriendsData({required this.friends, required this.incoming});
@@ -52,9 +59,12 @@ class ProfilePage extends StatefulWidget {
 class _ProfilePageState extends State<ProfilePage> {
   bool _uploadingImage = false;
   bool _friendActionInProgress = false;
+  bool _blockActionInProgress = false;
+  bool _openingChat = false;
   Future<String?>? _privateUsername;
   late Future<_ProfileFriendsData> _friendsFuture;
   Future<FriendStatus>? _friendStatusFuture;
+  Future<BlockStatus>? _blockStatusFuture;
 
   bool get _isOwnProfile =>
       FirebaseAuth.instance.currentUser?.uid == widget.userId;
@@ -65,6 +75,7 @@ class _ProfilePageState extends State<ProfilePage> {
     _friendsFuture = _loadFriendData();
     if (!_isOwnProfile) {
       _friendStatusFuture = FriendService.getStatus(widget.userId);
+      _blockStatusFuture = BlockService.getStatus(widget.userId);
     }
     if (_isOwnProfile) {
       _privateUsername = FirebaseFirestore.instance
@@ -83,6 +94,9 @@ class _ProfilePageState extends State<ProfilePage> {
       _friendStatusFuture = _isOwnProfile
           ? null
           : FriendService.getStatus(widget.userId);
+      _blockStatusFuture = _isOwnProfile
+          ? null
+          : BlockService.getStatus(widget.userId);
     }
   }
 
@@ -141,6 +155,7 @@ class _ProfilePageState extends State<ProfilePage> {
         _friendsFuture = _loadFriendData();
         if (!_isOwnProfile) {
           _friendStatusFuture = FriendService.getStatus(widget.userId);
+          _blockStatusFuture = BlockService.getStatus(widget.userId);
         }
       });
       _showNotice(switch (action) {
@@ -164,6 +179,132 @@ class _ProfilePageState extends State<ProfilePage> {
           postBuilder: widget.postBuilder,
           onSignOut: widget.onSignOut,
         ),
+      ),
+    );
+  }
+
+  Future<void> _openChat() async {
+    if (_openingChat) return;
+    setState(() => _openingChat = true);
+    try {
+      final profile = await DmService().getPublicProfile(widget.userId);
+      if (!mounted) return;
+      if (profile == null) {
+        _showNotice('Chat ဖွင့်ရန် ပရိုဖိုင်အချက်အလက် မရှိပါ။');
+        return;
+      }
+
+      final chatId = await DmService().openOrCreateChat(widget.userId);
+      if (!mounted) return;
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => ChatScreen(
+            chatId: chatId,
+            otherUid: profile.uid,
+            otherUserName: profile.displayName,
+            otherUserPhoto: profile.photoUrl ?? '',
+          ),
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        _showNotice('Chat ဖွင့်မရပါ: $error');
+      }
+    } finally {
+      if (mounted) setState(() => _openingChat = false);
+    }
+  }
+
+  Future<void> _toggleBlock() async {
+    if (_blockActionInProgress) return;
+    final blockStatusFuture = _blockStatusFuture;
+    if (blockStatusFuture == null) return;
+
+    try {
+      final status = await blockStatusFuture;
+      if (!mounted) return;
+      if (status.blockedByMe) {
+        setState(() => _blockActionInProgress = true);
+        await BlockService.unblock(widget.userId);
+        if (!mounted) return;
+        setState(() {
+          _blockActionInProgress = false;
+          _blockStatusFuture = BlockService.getStatus(widget.userId);
+          _friendStatusFuture = FriendService.getStatus(widget.userId);
+          _friendsFuture = _loadFriendData();
+        });
+        _showNotice('Block ဖြုတ်ပြီးပါပြီ။');
+        return;
+      }
+
+      final shouldBlock = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('User ကို Block မလား?'),
+          content: const Text(
+            'Block လုပ်လျှင် သူ့ post များကို feed မှ ဖျောက်ပြီး DM, call နှင့် friend request ကို တားပါမည်။',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('မလုပ်တော့ပါ'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              style: FilledButton.styleFrom(backgroundColor: appRed),
+              child: const Text('Block'),
+            ),
+          ],
+        ),
+      );
+      if (shouldBlock != true || !mounted) return;
+
+      setState(() => _blockActionInProgress = true);
+      await BlockService.block(widget.userId);
+      if (!mounted) return;
+      setState(() {
+        _blockActionInProgress = false;
+        _blockStatusFuture = BlockService.getStatus(widget.userId);
+        _friendStatusFuture = FriendService.getStatus(widget.userId);
+        _friendsFuture = _loadFriendData();
+      });
+      _showNotice('User ကို Block လုပ်ပြီးပါပြီ။');
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _blockActionInProgress = false);
+      _showNotice('Block ပြုလုပ်၍ မရပါ: $error');
+    }
+  }
+
+  Widget _buildBlockMenu() {
+    final future = _blockStatusFuture;
+    if (future == null) return const SizedBox.shrink();
+    return FutureBuilder<BlockStatus>(
+      future: future,
+      builder: (context, snapshot) => PopupMenuButton<String>(
+        tooltip: 'Block user',
+        enabled: !_blockActionInProgress,
+        onSelected: (_) => _toggleBlock(),
+        itemBuilder: (context) => [
+          PopupMenuItem(
+            value: snapshot.data?.blockedByMe == true ? 'unblock' : 'block',
+            child: Row(
+              children: [
+                Icon(
+                  snapshot.data?.blockedByMe == true
+                      ? Icons.person_remove_outlined
+                      : Icons.block,
+                ),
+                const SizedBox(width: 10),
+                Text(
+                  snapshot.data?.blockedByMe == true
+                      ? 'Block ဖြုတ်ရန်'
+                      : 'User ကို Block လုပ်ရန်',
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -208,10 +349,71 @@ class _ProfilePageState extends State<ProfilePage> {
 
         final status = snapshot.data!;
         if (status == FriendStatus.friends) {
-          return const Chip(
-            avatar: Icon(Icons.people_alt_outlined, size: 18),
-            label: Text('မိတ်ဆွေဖြစ်ပြီး'),
+          return Row(
+            children: [
+              Expanded(
+                child: Container(
+                  height: 44,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(24),
+                    border: Border.all(
+                      color: appYellow.withValues(alpha: 0.55),
+                    ),
+                    color: appYellow.withValues(alpha: 0.08),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.people_alt_outlined,
+                        size: 18,
+                        color: appYellow,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          'မိတ်ဆွေဖြစ်ပြီး',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.onSurface,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: SizedBox(
+                  height: 44,
+                  child: FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      shape: const StadiumBorder(),
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
+                    onPressed: _openingChat ? null : _openChat,
+                    icon: _openingChat
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.chat_bubble_outline, size: 17),
+                    label: const FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text('စကားပြောရန်'),
+                    ),
+                  ),
+                ),
+              ),
+            ],
           );
+        }
+        if (status == FriendStatus.blocked) {
+          return const SizedBox.shrink();
         }
         if (status == FriendStatus.outgoing) {
           return Wrap(
@@ -441,6 +643,42 @@ class _ProfilePageState extends State<ProfilePage> {
       ..showSnackBar(SnackBar(content: Text(message)));
   }
 
+  Future<void> _copyUsername(String username) async {
+    try {
+      await Clipboard.setData(ClipboardData(text: '@$username'));
+      if (!mounted) return;
+      _showNotice(
+        appText(context, 'Username copied.', 'Username ကူးယူပြီးပါပြီ။'),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      _showNotice('Username ကူးမရပါ: $error');
+    }
+  }
+
+  Widget _buildUsernameRow(String username, Color foregroundColor) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          '@$username',
+          style: TextStyle(color: foregroundColor.withValues(alpha: 0.65)),
+        ),
+        IconButton(
+          tooltip: appText(context, 'Copy username', 'Username ကူးရန်'),
+          visualDensity: VisualDensity.compact,
+          constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+          onPressed: () => _copyUsername(username),
+          icon: Icon(
+            Icons.copy_outlined,
+            size: 16,
+            color: foregroundColor.withValues(alpha: 0.65),
+          ),
+        ),
+      ],
+    );
+  }
+
   Future<void> _uploadProfileImage({required bool banner}) async {
     final user = FirebaseAuth.instance.currentUser;
     if (user == null || _uploadingImage) return;
@@ -450,26 +688,49 @@ class _ProfilePageState extends State<ProfilePage> {
       final picked = await ImagePicker().pickImage(
         source: ImageSource.gallery,
         imageQuality: 84,
-        maxWidth: banner ? 2000 : 1200,
-        maxHeight: banner ? 1200 : 1200,
+        maxWidth: banner ? 1600 : 1000,
+        maxHeight: banner ? 900 : 1000,
       );
       if (picked == null) return;
 
+      final cropped = await ImageCropper().cropImage(
+        sourcePath: picked.path,
+        maxWidth: banner ? 1600 : 1000,
+        maxHeight: banner ? 900 : 1000,
+        compressQuality: 88,
+        aspectRatio: banner
+            ? null
+            : const CropAspectRatio(ratioX: 1, ratioY: 1),
+        uiSettings: [
+          AndroidUiSettings(
+            toolbarTitle: banner ? 'Banner Crop' : 'Profile Photo Crop',
+            toolbarColor: appGreen,
+            toolbarWidgetColor: Colors.white,
+            activeControlsWidgetColor: appGreen,
+            statusBarLight: false,
+            lockAspectRatio: !banner,
+            freeStyleCropEnabled: banner,
+            hideBottomControls: false,
+          ),
+          IOSUiSettings(
+            title: banner ? 'Banner Crop' : 'Profile Photo Crop',
+            aspectRatioLockEnabled: !banner,
+            resetAspectRatioEnabled: banner,
+          ),
+        ],
+      );
+      if (cropped == null) return;
+
       final imageUrl = await MediaUploadService.upload(
-        picked,
+        XFile(cropped.path),
         category: banner ? 'banner' : 'avatar',
       );
 
       final field = banner ? 'bannerUrl' : 'photoUrl';
-      final firestore = FirebaseFirestore.instance;
-      final batch = firestore.batch();
-      batch.set(firestore.collection('users').doc(user.uid), {
-        field: imageUrl,
-      }, SetOptions(merge: true));
-      batch.set(firestore.collection('publicProfiles').doc(user.uid), {
-        field: imageUrl,
-      }, SetOptions(merge: true));
-      await batch.commit();
+      await MediaUploadService.saveProfileMedia(
+        field: field,
+        publicUrl: imageUrl,
+      );
 
       if (!banner) {
         try {
@@ -748,71 +1009,113 @@ class _ProfilePageState extends State<ProfilePage> {
   void _showSettings(Map<String, dynamic> profile, User user) {
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       backgroundColor: Theme.of(context).colorScheme.surface,
       showDragHandle: true,
       builder: (sheetContext) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.edit_outlined),
-              title: Text(appText(context, 'Edit profile', 'Profile ပြင်ရန်')),
-              onTap: () {
-                Navigator.pop(sheetContext);
-                _editProfile(profile);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.lock_reset),
-              title: Text(
-                appText(context, 'Reset password', 'စကားဝှက် ပြန်သတ်မှတ်ရန်'),
+        top: false,
+        child: FractionallySizedBox(
+          heightFactor: 0.78,
+          child: ListView(
+            padding: const EdgeInsets.only(bottom: 16),
+            children: [
+              ListTile(
+                leading: const Icon(Icons.edit_outlined),
+                title: Text(
+                  appText(context, 'Edit profile', 'Profile ပြင်ရန်'),
+                ),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  _editProfile(profile);
+                },
               ),
-              onTap: () {
-                Navigator.pop(sheetContext);
-                _resetPassword();
-              },
-            ),
-            ListTile(
-              leading: Icon(
-                user.emailVerified
-                    ? Icons.verified_outlined
-                    : Icons.mark_email_unread_outlined,
+              ListTile(
+                leading: const Icon(Icons.lock_reset),
+                title: Text(
+                  appText(context, 'Reset password', 'စကားဝှက် ပြန်သတ်မှတ်ရန်'),
+                ),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  _resetPassword();
+                },
               ),
-              title: Text(
-                user.emailVerified
-                    ? appText(context, 'Email verified', 'Email အတည်ပြုပြီး')
-                    : appText(context, 'Verify email', 'Email အတည်ပြုရန်'),
+              ListTile(
+                leading: Icon(
+                  user.emailVerified
+                      ? Icons.verified_outlined
+                      : Icons.mark_email_unread_outlined,
+                ),
+                title: Text(
+                  user.emailVerified
+                      ? appText(context, 'Email verified', 'Email အတည်ပြုပြီး')
+                      : appText(context, 'Verify email', 'Email အတည်ပြုရန်'),
+                ),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  if (!user.emailVerified) _resendVerification();
+                },
               ),
-              onTap: () {
-                Navigator.pop(sheetContext);
-                if (!user.emailVerified) _resendVerification();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.palette_outlined),
-              title: Text(appText(context, 'Theme', 'Theme')),
-              subtitle: Text(
-                appThemeMode.value == ThemeMode.dark
-                    ? 'Dark Theme'
-                    : 'Light Theme',
+              ListTile(
+                leading: const Icon(Icons.palette_outlined),
+                title: Text(appText(context, 'Theme', 'Theme')),
+                subtitle: Text(
+                  appThemeMode.value == ThemeMode.dark
+                      ? 'Dark Theme'
+                      : 'Light Theme',
+                ),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  _showThemePicker();
+                },
               ),
-              onTap: () {
-                Navigator.pop(sheetContext);
-                _showThemePicker();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.logout, color: appRed),
-              title: Text(
-                appText(context, 'Sign out', 'အကောင့်မှ ထွက်ရန်'),
-                style: const TextStyle(color: appRed),
+              ListTile(
+                leading: const Icon(Icons.groups_outlined),
+                title: Text(appText(context, 'Chat groups', 'Chat group များ')),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => const ChatGroupScreenPage(),
+                    ),
+                  );
+                },
               ),
-              onTap: () {
-                Navigator.pop(sheetContext);
-                _confirmSignOut();
-              },
-            ),
-          ],
+              ListTile(
+                leading: const Icon(Icons.block_outlined, color: appRed),
+                title: const Text('Blocked Users'),
+                subtitle: const Text('Block လုပ်ထားသော အကောင့်များ'),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => const BlockedUsersPage(),
+                    ),
+                  );
+                },
+              ),
+              Container(
+                margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                decoration: BoxDecoration(
+                  color: appRed.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: ListTile(
+                  leading: const Icon(Icons.logout, color: appRed),
+                  title: Text(
+                    appText(context, 'Sign out', 'အကောင့်မှ ထွက်ရန်'),
+                    style: const TextStyle(
+                      color: appRed,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    _confirmSignOut();
+                  },
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -830,6 +1133,10 @@ class _ProfilePageState extends State<ProfilePage> {
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext, true),
+            style: FilledButton.styleFrom(
+              backgroundColor: appRed,
+              foregroundColor: Colors.white,
+            ),
             child: Text(appText(context, 'Sign out', 'ထွက်မယ်')),
           ),
         ],
@@ -883,7 +1190,9 @@ class _ProfilePageState extends State<ProfilePage> {
                 }
               },
               icon: const Icon(Icons.settings_outlined),
-            ),
+            )
+          else
+            _buildBlockMenu(),
         ],
       ),
       body: StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
@@ -930,32 +1239,39 @@ class _ProfilePageState extends State<ProfilePage> {
                             top: 0,
                             right: 0,
                             height: 210,
-                            child: bannerUrl.isEmpty
-                                ? const DecoratedBox(
-                                    decoration: BoxDecoration(
-                                      gradient: LinearGradient(
-                                        colors: [appYellow, appGreen, appRed],
-                                        begin: Alignment.topLeft,
-                                        end: Alignment.bottomRight,
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: _isOwnProfile && !_uploadingImage
+                                  ? () => _uploadProfileImage(banner: true)
+                                  : null,
+                              child: bannerUrl.isEmpty
+                                  ? const DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        gradient: LinearGradient(
+                                          colors: [appYellow, appGreen, appRed],
+                                          begin: Alignment.topLeft,
+                                          end: Alignment.bottomRight,
+                                        ),
                                       ),
-                                    ),
-                                  )
-                                : Image.network(
-                                    bannerUrl,
-                                    fit: BoxFit.cover,
-                                    errorBuilder: (_, _, _) =>
-                                        const DecoratedBox(
-                                          decoration: BoxDecoration(
-                                            gradient: LinearGradient(
-                                              colors: [
-                                                appYellow,
-                                                appGreen,
-                                                appRed,
-                                              ],
+                                    )
+                                  : Image.network(
+                                      bannerUrl,
+                                      key: ValueKey<String>(bannerUrl),
+                                      fit: BoxFit.cover,
+                                      errorBuilder: (_, _, _) =>
+                                          const DecoratedBox(
+                                            decoration: BoxDecoration(
+                                              gradient: LinearGradient(
+                                                colors: [
+                                                  appYellow,
+                                                  appGreen,
+                                                  appRed,
+                                                ],
+                                              ),
                                             ),
                                           ),
-                                        ),
-                                  ),
+                                    ),
+                            ),
                           ),
                           Positioned(
                             left: 0,
@@ -970,46 +1286,55 @@ class _ProfilePageState extends State<ProfilePage> {
                                     ).scaffoldBackgroundColor,
                                     shape: BoxShape.circle,
                                   ),
-                                  child: CircleAvatar(
-                                    radius: 43,
-                                    backgroundColor: const Color(0xFF26362E),
-                                    backgroundImage: photoUrl.isEmpty
-                                        ? null
-                                        : NetworkImage(photoUrl),
-                                    child: photoUrl.isEmpty
-                                        ? Text(
-                                            initial,
-                                            style: const TextStyle(
-                                              color: appYellow,
-                                              fontSize: 28,
-                                              fontWeight: FontWeight.bold,
-                                            ),
-                                          )
+                                  child: InkWell(
+                                    onTap: _isOwnProfile && !_uploadingImage
+                                        ? () =>
+                                              _uploadProfileImage(banner: false)
                                         : null,
+                                    customBorder: const CircleBorder(),
+                                    child: CircleAvatar(
+                                      key: ValueKey<String>(photoUrl),
+                                      radius: 43,
+                                      backgroundColor: const Color(0xFF262626),
+                                      backgroundImage: photoUrl.isEmpty
+                                          ? null
+                                          : NetworkImage(photoUrl),
+                                      child: photoUrl.isEmpty
+                                          ? Text(
+                                              initial,
+                                              style: const TextStyle(
+                                                color: appYellow,
+                                                fontSize: 28,
+                                                fontWeight: FontWeight.bold,
+                                              ),
+                                            )
+                                          : null,
+                                    ),
                                   ),
                                 ),
                                 if (_isOwnProfile)
                                   Positioned(
                                     right: 0,
                                     bottom: 0,
-                                    child: InkWell(
-                                      onTap: _uploadingImage
+                                    child: IconButton(
+                                      tooltip: 'Change profile picture',
+                                      onPressed: _uploadingImage
                                           ? null
                                           : () => _uploadProfileImage(
                                               banner: false,
                                             ),
-                                      borderRadius: BorderRadius.circular(20),
-                                      child: Container(
-                                        padding: const EdgeInsets.all(6),
-                                        decoration: const BoxDecoration(
-                                          color: appYellow,
-                                          shape: BoxShape.circle,
-                                        ),
-                                        child: const Icon(
-                                          Icons.camera_alt_outlined,
-                                          color: Colors.white,
-                                          size: 15,
-                                        ),
+                                      style: IconButton.styleFrom(
+                                        backgroundColor: Colors.black,
+                                        foregroundColor: Colors.white,
+                                        minimumSize: const Size(32, 32),
+                                        maximumSize: const Size(32, 32),
+                                        padding: EdgeInsets.zero,
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                      icon: const Icon(
+                                        Icons.camera_alt_outlined,
+                                        size: 17,
                                       ),
                                     ),
                                   ),
@@ -1053,12 +1378,7 @@ class _ProfilePageState extends State<ProfilePage> {
                             ),
                           ),
                           if (username.isNotEmpty)
-                            Text(
-                              '@$username',
-                              style: TextStyle(
-                                color: foregroundColor.withValues(alpha: 0.65),
-                              ),
-                            )
+                            _buildUsernameRow(username, foregroundColor)
                           else if (_privateUsername != null)
                             FutureBuilder<String?>(
                               future: _privateUsername,
@@ -1070,13 +1390,9 @@ class _ProfilePageState extends State<ProfilePage> {
                                 if (savedUsername.isEmpty) {
                                   return const SizedBox.shrink();
                                 }
-                                return Text(
-                                  '@$savedUsername',
-                                  style: TextStyle(
-                                    color: foregroundColor.withValues(
-                                      alpha: 0.65,
-                                    ),
-                                  ),
+                                return _buildUsernameRow(
+                                  savedUsername,
+                                  foregroundColor,
                                 );
                               },
                             ),

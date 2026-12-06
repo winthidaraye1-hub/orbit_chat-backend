@@ -212,7 +212,7 @@ class _AiChatPageState extends State<AiChatPage> {
                       vertical: 12,
                     ),
                     decoration: BoxDecoration(
-                      color: isUser ? appGreen : const Color(0xFF191D2B),
+                      color: isUser ? appGreen : const Color(0xFF191919),
                       borderRadius: BorderRadius.circular(18),
                     ),
                     child: Text(message.text),
@@ -272,7 +272,7 @@ class _AiChatPageState extends State<AiChatPage> {
                           'Suka AI ကို မေးပါ...',
                         ),
                         filled: true,
-                        fillColor: const Color(0xFF191D2B),
+                        fillColor: const Color(0xFF191919),
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(24),
                           borderSide: BorderSide.none,

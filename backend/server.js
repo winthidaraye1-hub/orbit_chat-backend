@@ -526,6 +526,46 @@ app.post("/api/chats/open", requireFirebaseUser, async (req, res) => {
   }
 });
 
+app.post("/api/groups/community", requireFirebaseUser, async (req, res) => {
+  console.log("=== Group Creation Request Received ===");
+  const uid = req.firebaseUser.uid;
+  console.log("User ID:", uid);
+  
+  const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+  const bannerUrl = typeof req.body?.bannerUrl === "string"
+    ? req.body.bannerUrl.trim()
+    : "";
+
+  if (name.length === 0 || name.length > 60) {
+    console.log("Error: Invalid name length");
+    return res.status(400).json({ error: "Group အမည် မမှန်ကန်ပါ။" });
+  }
+  if (
+    bannerUrl &&
+    (!bannerUrl.startsWith("https://") ||
+      !bannerUrl.includes(`/users/${uid}/banner/`))
+  ) {
+    console.log("Error: Invalid banner URL");
+    return res.status(400).json({ error: "Group banner ပုံ မမှန်ကန်ပါ။" });
+  }
+
+  try {
+    const groupRef = firebaseDb.collection("communityGroups").doc();
+    await groupRef.set({
+      name,
+      bannerUrl: bannerUrl || null,
+      adminId: uid,
+      memberIds: [uid],
+      createdAt: FieldValue.serverTimestamp(),
+    });
+    console.log("Group created successfully with ID:", groupRef.id);
+    return res.json({ groupId: groupRef.id });
+  } catch (error) {
+    console.error("Community group creation failed:", error);
+    return res.status(500).json({ error: "Group ဖွဲ့မရပါ။" });
+  }
+});
+
 app.post("/api/chats/group", requireFirebaseUser, async (req, res) => {
   const currentUid = req.firebaseUser.uid;
   const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";

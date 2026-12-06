@@ -32,8 +32,8 @@ class _AuthPageState extends State<AuthPage> {
   String? _error;
   String? _success;
 
-  static const _background = Color(0xFF0B0D17);
-  static const _panel = Color(0xFF151827);
+  static const _background = Color(0xFF000000);
+  static const _panel = Color(0xFF151515);
   @override
   void dispose() {
     _displayName.dispose();
@@ -355,21 +355,35 @@ class _AuthPageState extends State<AuthPage> {
                           ),
                           child: const Icon(
                             Icons.forum_rounded,
-                            color: Color(0xFF0B0D17),
+                            color: Color(0xFF000000),
                             size: 32,
                           ),
                         ),
                       ),
                       const SizedBox(height: 20),
-                      Text(
-                        'BoAungDin',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 30,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 0.2,
+                      Text.rich(
+                        TextSpan(
+                          style: const TextStyle(
+                            fontSize: 30,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 0.2,
+                          ),
+                          children: const [
+                            TextSpan(
+                              text: 'Bo',
+                              style: TextStyle(color: appYellow),
+                            ),
+                            TextSpan(
+                              text: 'Aung',
+                              style: TextStyle(color: appGreen),
+                            ),
+                            TextSpan(
+                              text: 'Din',
+                              style: TextStyle(color: appRed),
+                            ),
+                          ],
                         ),
+                        textAlign: TextAlign.center,
                       ),
                       const SizedBox(height: 7),
                       Text(
@@ -391,7 +405,7 @@ class _AuthPageState extends State<AuthPage> {
                       Container(
                         padding: const EdgeInsets.all(20),
                         decoration: BoxDecoration(
-                          color: const Color(0xFF101321).withOpacity(0.94),
+                          color: const Color(0xFF101010).withOpacity(0.94),
                           borderRadius: BorderRadius.circular(26),
                           border: Border.all(
                             color: Colors.white.withOpacity(0.07),
@@ -610,7 +624,7 @@ class _AuthPageState extends State<AuthPage> {
                                     onPressed: _busy ? null : _submit,
                                     style: ElevatedButton.styleFrom(
                                       backgroundColor: Colors.transparent,
-                                      foregroundColor: const Color(0xFF0B0D17),
+                                      foregroundColor: const Color(0xFF0B0B0B),
                                       disabledBackgroundColor:
                                           Colors.transparent,
                                       shadowColor: Colors.transparent,
@@ -640,7 +654,7 @@ class _AuthPageState extends State<AuthPage> {
                                                     'ဝင်မယ်',
                                                   ),
                                             style: const TextStyle(
-                                              color: Color(0xFF0B0D17),
+                                              color: Color(0xFF0B0B0B),
                                               fontSize: 16,
                                               fontWeight: FontWeight.bold,
                                             ),
