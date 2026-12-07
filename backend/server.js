@@ -932,6 +932,68 @@ const modeInstructions = {
   translate: "ဘာသာပြန်ရာတွင် မူရင်းအဓိပ္ပာယ်ကို ထိန်းသိမ်းပါ။",
 };
 
+
+// Product image upload via Render. The mobile app sends raw image bytes to
+// this endpoint; Render uploads them to R2. This avoids direct phone -> R2 TLS.
+app.put(
+  "/api/storage/upload-product",
+  requireFirebaseUser,
+  express.raw({
+    type: ["image/jpeg", "image/png", "image/webp"],
+    limit: "8mb",
+  }),
+  async (req, res) => {
+    const contentType = req.headers["content-type"];
+    const filePolicy = uploadPolicies.get("product")?.get(contentType);
+
+    if (!filePolicy) {
+      return res.status(400).json({
+        error: "JPEG, PNG သို့မဟုတ် WebP ပုံသာ တင်နိုင်ပါသည်။",
+      });
+    }
+
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      return res.status(400).json({ error: "ပုံဖိုင် မရရှိပါ။" });
+    }
+
+    if (req.body.length > filePolicy.maxBytes) {
+      return res.status(413).json({ error: "ပုံအရွယ်အစားသည် 8 MB ထက် မကျော်ရပါ။" });
+    }
+
+    try {
+      const objectKey =
+        `users/${req.firebaseUser.uid}/product/${randomUUID()}.${filePolicy.extension}`;
+
+      await r2.send(new PutObjectCommand({
+        Bucket: r2BucketName,
+        Key: objectKey,
+        Body: req.body,
+        ContentType: contentType,
+        ContentLength: req.body.length,
+        CacheControl: "public, max-age=31536000, immutable",
+      }));
+
+      const encodedKey = objectKey.split("/").map(encodeURIComponent).join("/");
+      return res.status(201).json({
+        publicUrl: `${r2PublicBaseUrl}/${encodedKey}`,
+      });
+    } catch (error) {
+      // Do not log credentials or signed URLs. Error name/message help diagnose
+      // Render -> R2 TLS, credentials, bucket, and permission failures.
+      console.error("Product R2 upload failed:", {
+        name: error?.name,
+        message: error?.message,
+        code: error?.Code || error?.code,
+        requestId: error?.$metadata?.requestId,
+        httpStatusCode: error?.$metadata?.httpStatusCode,
+      });
+      return res.status(502).json({
+        error: "Render မှ Cloudflare R2 သို့ ပုံတင်မရပါ။ Backend Logs ကို စစ်ဆေးပါ။",
+      });
+    }
+  },
+);
+
 app.post("/api/storage/presign", requireFirebaseUser, async (req, res) => {
   const { category, contentType, size } = req.body;
   const filePolicy = uploadPolicies.get(category)?.get(contentType);

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:http/http.dart' as http;
+import 'package:mime/mime.dart';
 
 // ====== သင့် Render Backend URL ကို ဒီမှာ ထည့်ပါ ======
 const String backendBaseUrl = 'https://sukachat-backend.onrender.com'; 
@@ -534,6 +535,14 @@ class _AddProductScreenState extends State<AddProductScreen> {
     'အခြား',
   ];
 
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _priceController.dispose();
+    _descController.dispose();
+    super.dispose();
+  }
+
   // ဖုန်းထဲမှ ပုံရွေးချယ်ခြင်း
   Future<void> _pickImage() async {
     final picker = ImagePicker();
@@ -545,53 +554,115 @@ class _AddProductScreenState extends State<AddProductScreen> {
     }
   }
 
-  // 🟢 R2 သို့ ပုံတင်ပြီး Public URL ရယူသည့် Function
+  // Flutter -> Render -> Cloudflare R2.
+  // ဖုန်းက R2 ကို တိုက်ရိုက် HTTPS ချိတ်ဆက်စရာမလိုတော့ပါ။
   Future<String?> _uploadImageToR2(File imageFile) async {
+    var currentStep = 'စတင်ခြင်း';
+
     try {
       final user = FirebaseAuth.instance.currentUser;
-      if (user == null) throw Exception("အကောင့်ဝင်ထားဖို့ လိုပါတယ်");
-      
+      if (user == null) {
+        throw Exception('အကောင့်ဝင်ထားဖို့ လိုပါတယ်။');
+      }
+
+      currentStep = 'ပုံဖိုင်စစ်ဆေးခြင်း';
+      if (!await imageFile.exists()) {
+        throw Exception('ရွေးထားသော ပုံဖိုင်ကို မတွေ့ပါ။');
+      }
+
+      final fileBytes = await imageFile.readAsBytes();
+      if (fileBytes.isEmpty) {
+        throw Exception('ပုံဖိုင်သည် ဗလာဖြစ်နေပါသည်။');
+      }
+
+      final contentType = lookupMimeType(
+            imageFile.path,
+            headerBytes: fileBytes.take(32).toList(),
+          ) ??
+          'application/octet-stream';
+
+      const allowedTypes = {
+        'image/jpeg',
+        'image/png',
+        'image/webp',
+      };
+      if (!allowedTypes.contains(contentType)) {
+        throw Exception('JPEG, PNG သို့မဟုတ် WebP ပုံသာ တင်နိုင်ပါသည်။');
+      }
+
+      // Backend policy ထဲတွင် product image limit သည် 8 MB ဖြစ်သည်။
+      if (fileBytes.length > 8 * 1024 * 1024) {
+        throw Exception('ပုံအရွယ်အစားသည် 8 MB ထက် မကျော်ရပါ။');
+      }
+
+      currentStep = 'Firebase Token ရယူခြင်း';
       final token = await user.getIdToken();
-
-      // ၁။ Backend ဆီက Presigned URL တောင်းခံခြင်း
-      final presignResponse = await http.post(
-        Uri.parse('$backendBaseUrl/api/storage/presign'),
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer $token',
-        },
-        body: jsonEncode({
-          'category': 'product', // သင့် server.js ထဲက uploadPolicies နဲ့ ကိုက်ညီရပါမယ်
-          'contentType': 'image/jpeg',
-          'size': await imageFile.length(),
-        }),
-      );
-
-      if (presignResponse.statusCode != 200) {
-        throw Exception('Presigned URL ရယူမရပါ- ${presignResponse.body}');
+      if (token == null || token.isEmpty) {
+        throw Exception('Firebase Authentication Token မရရှိပါ။');
       }
 
-      final presignData = jsonDecode(presignResponse.body);
-      final String uploadUrl = presignData['uploadUrl'];
-      final String publicUrl = presignData['publicUrl'];
+      // Presigned URL မသုံးတော့ပါ။ ပုံကို Render သို့ပို့ပြီး
+      // Render Backend က R2 သို့ upload လုပ်ပေးမည်။
+      currentStep = 'Render မှတစ်ဆင့် R2 Upload';
+      final uri = Uri.parse('$backendBaseUrl/api/storage/upload-product')
+          .replace(queryParameters: {
+        'contentType': contentType,
+      });
 
-      // ၂။ ရလာတဲ့ Presigned URL ကို သုံးပြီး R2 ဆီ တိုက်ရိုက် ပုံတင်ခြင်း
-      final uploadRequest = http.Request('PUT', Uri.parse(uploadUrl));
-      uploadRequest.headers['Content-Type'] = 'image/jpeg';
-      uploadRequest.bodyBytes = await imageFile.readAsBytes();
+      final response = await http
+          .put(
+            uri,
+            headers: {
+              'Authorization': 'Bearer $token',
+              'Content-Type': contentType,
+              'Accept': 'application/json',
+            },
+            body: fileBytes,
+          )
+          .timeout(const Duration(seconds: 120));
 
-      final uploadResponse = await uploadRequest.send();
-      
-      if (uploadResponse.statusCode == 200) {
-        return publicUrl; // အောင်မြင်ရင် လင့်ခ်ပြန်ပေးမယ်
-      } else {
-        throw Exception('ပုံတင်မရပါ- ${uploadResponse.statusCode}');
+      debugPrint('[ShopUpload] Render upload status: ${response.statusCode}');
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw Exception(
+          'Render Upload API က ${response.statusCode} ပြန်ပေးသည်။ '
+          '${response.body}',
+        );
       }
-    } catch (e) {
-      print('R2 Upload Error: $e');
+
+      final dynamic decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) {
+        throw Exception('Backend Response JSON ပုံစံ မမှန်ပါ။');
+      }
+
+      final publicUrl = decoded['publicUrl']?.toString();
+      if (publicUrl == null || publicUrl.isEmpty) {
+        throw Exception('Backend မှ publicUrl မရရှိပါ။');
+      }
+
+      debugPrint('[ShopUpload] Product image uploaded successfully.');
+      return publicUrl;
+    } on http.ClientException catch (e, stackTrace) {
+      debugPrint('[ShopUpload] Client error at $currentStep: $e');
+      debugPrintStack(stackTrace: stackTrace);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('ပုံတင်ရာတွင် အမှားရှိပါသည်- $e')),
+          SnackBar(
+            content: Text('$currentStep ချိတ်ဆက်မှု မအောင်မြင်ပါ: $e'),
+            duration: const Duration(seconds: 8),
+          ),
+        );
+      }
+      return null;
+    } catch (e, stackTrace) {
+      debugPrint('[ShopUpload] Failed at $currentStep: $e');
+      debugPrintStack(stackTrace: stackTrace);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('$currentStep မအောင်မြင်ပါ: $e'),
+            duration: const Duration(seconds: 8),
+          ),
         );
       }
       return null;
