@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
@@ -25,7 +26,8 @@ import 'group_screen_page.dart';
 import 'backend_config.dart';
 
 // 🔴 ဈေးဆိုင်အတွက် လိုအပ်သော ဖိုင်များ (သင့် lib ထဲမှာ ဒီအမည်တွေနဲ့ ဖိုင်ရှိဖို့ လိုပါတယ်)
-import 'shop_screen_page.dart';
+// ရှိပြီးသား import ကို ဖျက်ပြီး ဒီလိုပြင်ရေးပါ
+import 'shop_screen_page.dart' hide backendBaseUrl;
 import 'add_product_screen.dart';
 
 // Background မှာ Notification ဝင်လာရင် လုပ်ဆောင်ရန် Function
@@ -40,6 +42,7 @@ final FlutterLocalNotificationsPlugin flutterLocalNotificationsPlugin =
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  HttpOverrides.global = MyHttpOverrides(); // 👈 ဒီလိုင်း ထည့်ပါ
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
 
   FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
@@ -77,6 +80,8 @@ void main() async {
 
   runApp(const BoAungDinApp());
 }
+
+HttpOverrides? MyHttpOverrides() {}
 
 class BoAungDinApp extends StatefulWidget {
   const BoAungDinApp({super.key});

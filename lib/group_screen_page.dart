@@ -139,6 +139,9 @@ class _ChatGroupScreenPageState extends State<ChatGroupScreenPage> {
   }
 }
 
+// ==========================================
+// 1. Create Chat Group
+// ==========================================
 class CreateGroupPage extends StatefulWidget {
   const CreateGroupPage({super.key});
 
@@ -355,6 +358,9 @@ class _CreateGroupPageState extends State<CreateGroupPage> {
   }
 }
 
+// ==========================================
+// 2. Community Group Screen
+// ==========================================
 class CommunityGroupScreenPage extends StatefulWidget {
   const CommunityGroupScreenPage({super.key});
 
@@ -364,192 +370,19 @@ class CommunityGroupScreenPage extends StatefulWidget {
 }
 
 class _CommunityGroupScreenPageState extends State<CommunityGroupScreenPage> {
-  final _nameController = TextEditingController();
-  XFile? _banner;
-  bool _creating = false;
-  bool _searchMode = false;
   final _searchController = TextEditingController();
+  bool _searchMode = false;
 
   @override
   void dispose() {
-    _nameController.dispose();
     _searchController.dispose();
     super.dispose();
   }
 
-  Future<void> _pickBanner() async {
-    final picked = await ImagePicker().pickImage(
-      source: ImageSource.gallery,
-      imageQuality: 84,
-      maxWidth: 1600,
-      maxHeight: 900,
-    );
-    if (picked == null || !mounted) return;
-
-    final cropped = await ImageCropper().cropImage(
-      sourcePath: picked.path,
-      maxWidth: 1600,
-      maxHeight: 900,
-      compressQuality: 88,
-      uiSettings: [
-        AndroidUiSettings(
-          toolbarTitle: 'Group Banner Crop',
-          toolbarColor: appGreen,
-          toolbarWidgetColor: Colors.white,
-          activeControlsWidgetColor: appGreen,
-          statusBarLight: false,
-          lockAspectRatio: false,
-          freeStyleCropEnabled: true,
-          hideBottomControls: false,
-        ),
-        IOSUiSettings(
-          title: 'Group Banner Crop',
-          resetAspectRatioEnabled: true,
-        ),
-      ],
-    );
-    if (cropped != null && mounted) {
-      setState(() => _banner = XFile(cropped.path));
-    }
-  }
-
-  Future<void> _createGroup() async {
-    final name = _nameController.text.trim();
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(appText(context, 'Sign in required.', 'အကောင့်ဝင်ပါ။')),
-        ),
-      );
-      return;
-    }
-    if (name.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            appText(context, 'Enter a group name.', 'Group အမည် ထည့်ပါ။'),
-          ),
-        ),
-      );
-      return;
-    }
-    setState(() => _creating = true);
-    try {
-      String? bannerUrl;
-      if (_banner != null) {
-        bannerUrl = await MediaUploadService.upload(
-          _banner!,
-          category: 'banner',
-        );
-      }
-      final groupId = await DmService().createCommunityGroup(
-        name: name,
-        bannerUrl: bannerUrl,
-      );
-      if (!mounted) return;
-      Navigator.of(context).pop();
-      await Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => CommunityGroupDetailPage(groupId: groupId),
-        ),
-      );
-    } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              appText(
-                context,
-                'Could not create group: $error',
-                'Group ဖွဲ့မရပါ: $error',
-              ),
-            ),
-          ),
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _creating = false);
-    }
-  }
-
-  void _showCreateSheet() {
-    _nameController.clear();
-    _banner = null;
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (sheetContext) => StatefulBuilder(
-        builder: (context, setSheetState) => Padding(
-          padding: EdgeInsets.only(
-            left: 16,
-            right: 16,
-            bottom: MediaQuery.viewInsetsOf(context).bottom + 16,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              GestureDetector(
-                onTap: () async {
-                  await _pickBanner();
-                  setSheetState(() {});
-                },
-                child: Container(
-                  height: 150,
-                  width: double.infinity,
-                  decoration: BoxDecoration(
-                    color: Theme.of(
-                      context,
-                    ).colorScheme.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(14),
-                    image: _banner == null
-                        ? null
-                        : DecorationImage(
-                            image: FileImage(File(_banner!.path)),
-                            fit: BoxFit.cover,
-                          ),
-                  ),
-                  child: _banner == null
-                      ? Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            const Icon(Icons.add_photo_alternate_outlined),
-                            const SizedBox(height: 6),
-                            Text(appText(context, 'Add banner', 'Banner ပုံ')),
-                          ],
-                        )
-                      : null,
-                ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: _nameController,
-                maxLength: 60,
-                onChanged: (_) => setSheetState(() {}),
-                decoration: InputDecoration(
-                  labelText: appText(context, 'Group name', 'Group အမည်'),
-                ),
-              ),
-              const SizedBox(height: 8),
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton(
-                  onPressed: _creating || _nameController.text.trim().isEmpty
-                      ? null
-                      : _createGroup,
-                  child: _creating
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : Text(appText(context, 'Create', 'ဖွဲ့မည်')),
-                ),
-              ),
-            ],
-          ),
-        ),
+  void _openCreateGroupPage() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const CreateCommunityGroupPage(),
       ),
     );
   }
@@ -586,7 +419,7 @@ class _CommunityGroupScreenPageState extends State<CommunityGroupScreenPage> {
       floatingActionButton: uid == null
           ? null
           : FloatingActionButton(
-              onPressed: _showCreateSheet,
+              onPressed: _openCreateGroupPage,
               child: const Icon(Icons.add),
             ),
       body: uid == null
@@ -674,6 +507,316 @@ class _CommunityGroupScreenPageState extends State<CommunityGroupScreenPage> {
   }
 }
 
+// ==========================================
+// 3. Create Community Group Page
+// ==========================================
+class CreateCommunityGroupPage extends StatefulWidget {
+  const CreateCommunityGroupPage({super.key});
+
+  @override
+  State<CreateCommunityGroupPage> createState() =>
+      _CreateCommunityGroupPageState();
+}
+
+class _CreateCommunityGroupPageState extends State<CreateCommunityGroupPage> {
+  final _nameController = TextEditingController();
+  final _searchController = TextEditingController();
+  XFile? _banner;
+  bool _creating = false;
+  
+  String _privacy = 'Public';
+  final _selectedMemberIds = <String>{};
+  late final Future<List<PublicProfile>> _friendsFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _friendsFuture = _loadFriends();
+  }
+
+  Future<List<PublicProfile>> _loadFriends() async {
+    try {
+      final overview = await FriendService.loadFriends(
+        FirebaseAuth.instance.currentUser?.uid ?? '',
+      );
+      final profiles = await Future.wait(
+        overview.friends.map(DmService().getPublicProfile),
+      );
+      return profiles.whereType<PublicProfile>().toList();
+    } catch (e) {
+      return [];
+    }
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pickBanner() async {
+    final picked = await ImagePicker().pickImage(
+      source: ImageSource.gallery,
+      imageQuality: 84,
+      maxWidth: 1600,
+      maxHeight: 900,
+    );
+    if (picked == null || !mounted) return;
+
+    final cropped = await ImageCropper().cropImage(
+      sourcePath: picked.path,
+      maxWidth: 1600,
+      maxHeight: 900,
+      compressQuality: 88,
+      uiSettings: [
+        AndroidUiSettings(
+          toolbarTitle: 'Group Banner Crop',
+          toolbarColor: appGreen,
+          toolbarWidgetColor: Colors.white,
+          activeControlsWidgetColor: appGreen,
+          statusBarLight: false,
+          lockAspectRatio: false,
+          freeStyleCropEnabled: true,
+          hideBottomControls: false,
+        ),
+        IOSUiSettings(
+          title: 'Group Banner Crop',
+          resetAspectRatioEnabled: true,
+        ),
+      ],
+    );
+    if (cropped != null && mounted) {
+      setState(() => _banner = XFile(cropped.path));
+    }
+  }
+
+  Future<void> _createGroup() async {
+    final name = _nameController.text.trim();
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(appText(context, 'Sign in required.', 'အကောင့်ဝင်ပါ။')),
+        ),
+      );
+      return;
+    }
+    if (name.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            appText(context, 'Enter a group name.', 'Group အမည် ထည့်ပါ။'),
+          ),
+        ),
+      );
+      return;
+    }
+    setState(() => _creating = true);
+    try {
+      String? bannerUrl;
+      if (_banner != null) {
+        bannerUrl = await MediaUploadService.upload(
+          _banner!,
+          category: 'banner',
+        );
+      }
+      
+      final groupId = await DmService().createCommunityGroup(
+        name: name,
+        bannerUrl: bannerUrl,
+      );
+      
+      if (!mounted) return;
+      Navigator.of(context).pop();
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => CommunityGroupDetailPage(groupId: groupId),
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              appText(
+                context,
+                'Could not create group: $error',
+                'Group ဖွဲ့မရပါ: $error',
+              ),
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _creating = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(appText(context, 'Create Group', 'Group အသစ်ဖွဲ့ရန်')),
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          GestureDetector(
+            onTap: _pickBanner,
+            child: Container(
+              height: 160,
+              width: double.infinity,
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(12),
+                image: _banner == null
+                    ? null
+                    : DecorationImage(
+                        image: FileImage(File(_banner!.path)),
+                        fit: BoxFit.cover,
+                      ),
+              ),
+              child: _banner == null
+                  ? Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(Icons.add_photo_alternate_outlined, size: 36, color: theme.colorScheme.onSurfaceVariant),
+                        const SizedBox(height: 8),
+                        Text(
+                          appText(context, 'Add Cover Photo', 'ပုံ Cover ထည့်ရန်'),
+                          style: TextStyle(color: theme.colorScheme.onSurfaceVariant),
+                        ),
+                      ],
+                    )
+                  : Align(
+                      alignment: Alignment.topRight,
+                      child: Padding(
+                        padding: const EdgeInsets.all(8.0),
+                        child: CircleAvatar(
+                          backgroundColor: Colors.black54,
+                          child: IconButton(
+                            icon: const Icon(Icons.edit, size: 18, color: Colors.white),
+                            onPressed: _pickBanner,
+                          ),
+                        ),
+                      ),
+                    ),
+            ),
+          ),
+          const SizedBox(height: 20),
+          TextField(
+            controller: _nameController,
+            maxLength: 60,
+            decoration: InputDecoration(
+              labelText: appText(context, 'Group Name', 'Group အမည်'),
+              border: const OutlineInputBorder(),
+            ),
+            onChanged: (_) => setState(() {}),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            appText(context, 'Privacy', 'ကိုယ်ရေးကာကွယ်မှု'),
+            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+          ),
+          const SizedBox(height: 8),
+          RadioListTile<String>(
+            title: Text(appText(context, 'Public', 'အများမြင်နိုင်သော')),
+            subtitle: Text(appText(context, 'Anyone can see who is in the group.', 'မည်သူမဆို ကြည့်နိုင်သည်။')),
+            value: 'Public',
+            groupValue: _privacy,
+            onChanged: (val) => setState(() => _privacy = val!),
+            contentPadding: EdgeInsets.zero,
+          ),
+          RadioListTile<String>(
+            title: Text(appText(context, 'Private', 'သီးသန့်')),
+            subtitle: Text(appText(context, 'Only members can see who is in the group.', 'အဖွဲ့ဝင်များသာ ကြည့်နိုင်သည်။')),
+            value: 'Private',
+            groupValue: _privacy,
+            onChanged: (val) => setState(() => _privacy = val!),
+            contentPadding: EdgeInsets.zero,
+          ),
+          const Divider(height: 32),
+          Text(
+            appText(context, 'Invite Friends', 'မိတ်ဆွေများကို ဖိတ်ခေါ်ရန်'),
+            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _searchController,
+            decoration: InputDecoration(
+              hintText: appText(context, 'Search friends', 'မိတ်ဆွေများ ရှာရန်'),
+              prefixIcon: const Icon(Icons.search),
+              filled: true,
+              fillColor: theme.colorScheme.surfaceContainerHighest,
+              border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+            ),
+            onChanged: (_) => setState(() {}),
+          ),
+          const SizedBox(height: 8),
+          FutureBuilder<List<PublicProfile>>(
+            future: _friendsFuture,
+            builder: (context, snapshot) {
+              if (!snapshot.hasData) {
+                return const Center(child: Padding(padding: EdgeInsets.all(16), child: CircularProgressIndicator()));
+              }
+              final friends = snapshot.data!;
+              final filtered = friends.where((f) => f.displayName.toLowerCase().contains(_searchController.text.toLowerCase())).toList();
+              if (filtered.isEmpty) {
+                return Padding(
+                  padding: const EdgeInsets.all(16.0),
+                  child: Text(appText(context, 'No friends found.', 'မိတ်ဆွေ မတွေ့ပါ။')),
+                );
+              }
+              return Column(
+                children: filtered.map((friend) {
+                  final selected = _selectedMemberIds.contains(friend.uid);
+                  return CheckboxListTile(
+                    value: selected,
+                    onChanged: _creating ? null : (val) {
+                      setState(() {
+                        if (val == true) {
+                          _selectedMemberIds.add(friend.uid);
+                        } else {
+                          _selectedMemberIds.remove(friend.uid);
+                        }
+                      });
+                    },
+                    secondary: CircleAvatar(
+                      backgroundImage: friend.photoUrl == null ? null : NetworkImage(friend.photoUrl!),
+                      child: friend.photoUrl == null ? Text(friend.displayName.characters.first) : null,
+                    ),
+                    title: Text(friend.displayName),
+                    contentPadding: EdgeInsets.zero,
+                  );
+                }).toList(),
+              );
+            },
+          ),
+        ],
+      ),
+      bottomNavigationBar: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: SizedBox(
+            height: 50,
+            child: FilledButton(
+              onPressed: _creating || _nameController.text.trim().isEmpty ? null : _createGroup,
+              child: _creating
+                  ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                  : Text(appText(context, 'Create Group', 'Group ဖွဲ့မည်'), style: const TextStyle(fontSize: 16)),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ==========================================
+// 4. Community Group Detail Page (Post တွေကို လူတိုင်းမြင်နိုင်မယ်)
+// ==========================================
 class CommunityGroupDetailPage extends StatefulWidget {
   const CommunityGroupDetailPage({super.key, required this.groupId});
 
@@ -711,10 +854,12 @@ class _CommunityGroupDetailPageState extends State<CommunityGroupDetailPage> {
     final uid = FirebaseAuth.instance.currentUser?.uid;
     final text = _postController.text.trim();
     if (uid == null || text.isEmpty) return;
+    
+    // Member ဖြစ်ပြီးသားဆိုရင် တိုက်ရိုက် approved ပေးလိုက်မယ် (သို့မဟုတ် pending ထားချင်ရင် ပြောင်းနိုင်ပါတယ်)
     await _groupRef.collection('posts').add({
       'text': text,
       'authorId': uid,
-      'status': 'pending',
+      'status': 'approved', // ဒီနေရာမှာ 'pending' လို့ထားရင် Admin က ပြန်စစ်ရပါမယ်
       'createdAt': FieldValue.serverTimestamp(),
     });
     _postController.clear();
@@ -804,6 +949,7 @@ class _CommunityGroupDetailPageState extends State<CommunityGroupDetailPage> {
                 ),
             ],
           ),
+          // 🟢 အဖွဲ့ဝင် (Member) ဖြစ်နေရင် Post တင်ခွင့်ပြုမယ်
           floatingActionButton: isMember
               ? FloatingActionButton(
                   onPressed: _showPostComposer,
@@ -852,11 +998,7 @@ class _CommunityGroupDetailPageState extends State<CommunityGroupDetailPage> {
                             onPressed: requested ? null : _requestJoin,
                             child: Text(
                               requested
-                                  ? appText(
-                                      context,
-                                      'Requested',
-                                      'တောင်းဆိုပြီး',
-                                    )
+                                  ? appText(context, 'Requested', 'တောင်းဆိုပြီး')
                                   : appText(context, 'Join', 'Join'),
                             ),
                           );
@@ -870,6 +1012,7 @@ class _CommunityGroupDetailPageState extends State<CommunityGroupDetailPage> {
                 child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
                   stream: _groupRef
                       .collection('posts')
+                      // 🟢 အဖွဲ့ဝင်မဟုတ်တဲ့သူတွေလည်း မြင်နိုင်အောင် approved ဖြစ်တဲ့ Post တွေကို ပြမယ်
                       .where('status', isEqualTo: 'approved')
                       .orderBy('createdAt', descending: true)
                       .snapshots(),
@@ -909,6 +1052,9 @@ class _CommunityGroupDetailPageState extends State<CommunityGroupDetailPage> {
   }
 }
 
+// ==========================================
+// 5. Community Group Settings Page (Admin Only)
+// ==========================================
 class CommunityGroupSettingsPage extends StatefulWidget {
   const CommunityGroupSettingsPage({super.key, required this.groupId});
 
@@ -926,6 +1072,7 @@ class _CommunityGroupSettingsPageState
       .collection('communityGroups')
       .doc(widget.groupId);
 
+  // 🟢 Admin က Join Request လက်ခံခြင်း
   Future<void> _acceptJoin(String uid) async {
     await FirebaseFirestore.instance.runTransaction((transaction) async {
       final snapshot = await transaction.get(_groupRef);
@@ -1009,6 +1156,7 @@ class _CommunityGroupSettingsPageState
         ),
         body: TabBarView(
           children: [
+            // Join Requests Tab
             StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
               stream: _groupRef.collection('joinRequests').snapshots(),
               builder: (context, snapshot) {
@@ -1019,11 +1167,7 @@ class _CommunityGroupSettingsPageState
                 if (requests.isEmpty) {
                   return Center(
                     child: Text(
-                      appText(
-                        context,
-                        'No join requests.',
-                        'Join တောင်းဆိုမှု မရှိပါ။',
-                      ),
+                      appText(context, 'No join requests.', 'Join တောင်းဆိုမှု မရှိပါ။'),
                     ),
                   );
                 }
@@ -1039,12 +1183,12 @@ class _CommunityGroupSettingsPageState
                           IconButton(
                             tooltip: appText(context, 'Accept', 'လက်ခံ'),
                             onPressed: () => _acceptJoin(uid),
-                            icon: const Icon(Icons.check),
+                            icon: const Icon(Icons.check, color: Colors.green),
                           ),
                           IconButton(
                             tooltip: appText(context, 'Reject', 'ပယ်ဖျက်'),
                             onPressed: () => _rejectJoin(uid),
-                            icon: const Icon(Icons.close),
+                            icon: const Icon(Icons.close, color: Colors.red),
                           ),
                         ],
                       ),
@@ -1053,6 +1197,7 @@ class _CommunityGroupSettingsPageState
                 );
               },
             ),
+            // Pending Posts Tab
             StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
               stream: _groupRef
                   .collection('posts')
@@ -1082,12 +1227,12 @@ class _CommunityGroupSettingsPageState
                           IconButton(
                             tooltip: appText(context, 'Approve', 'လက်ခံ'),
                             onPressed: () => _approvePost(post.id),
-                            icon: const Icon(Icons.check),
+                            icon: const Icon(Icons.check, color: Colors.green),
                           ),
                           IconButton(
                             tooltip: appText(context, 'Reject', 'ပယ်ဖျက်'),
                             onPressed: () => _rejectPost(post.id),
-                            icon: const Icon(Icons.close),
+                            icon: const Icon(Icons.close, color: Colors.red),
                           ),
                         ],
                       ),
@@ -1096,6 +1241,7 @@ class _CommunityGroupSettingsPageState
                 );
               },
             ),
+            // Members Tab
             StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
               stream: _groupRef.snapshots(),
               builder: (context, snapshot) {

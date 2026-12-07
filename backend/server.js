@@ -86,6 +86,7 @@ const uploadPolicies = new Map([
   ])],
   ["avatar", imageTypes],
   ["banner", imageTypes],
+  ["product", imageTypes], // 🟢 ပစ္စည်းပုံအတွက် အသစ်ထည့်ထားသည်
 ]);
 
 async function requireFirebaseUser(req, res, next) {
@@ -129,6 +130,56 @@ async function getBlockState(firstUid, secondUid) {
   };
 }
 
+// ==========================================
+// 🟢 PRODUCTS API (အသစ်ထည့်သွင်းထားသည်)
+// ==========================================
+app.get("/api/products", async (req, res) => {
+  try {
+    const snapshot = await firebaseDb.collection("products").orderBy("createdAt", "desc").limit(100).get();
+    const products = snapshot.docs.map(doc => ({
+      id: doc.id,
+      ...doc.data()
+    }));
+    return res.json(products);
+  } catch (error) {
+    console.error("Products fetch failed:", error);
+    return res.status(500).json({ error: "ပစ္စည်းစာရင်း ဖတ်မရပါ။" });
+  }
+});
+
+app.post("/api/products", requireFirebaseUser, async (req, res) => {
+  const uid = req.firebaseUser.uid;
+  const { name, price, description, category, image, sellerName } = req.body || {};
+
+  if (!name || typeof name !== 'string' || name.trim().length === 0) {
+    return res.status(400).json({ error: "ပစ္စည်းအမည် မမှန်ကန်ပါ။" });
+  }
+  if (typeof price !== 'number' || price < 0) {
+    return res.status(400).json({ error: "ဈေးနှုန်း မမှန်ကန်ပါ။" });
+  }
+
+  try {
+    const productRef = firebaseDb.collection("products").doc();
+    await productRef.set({
+      name: name.trim(),
+      price: price,
+      description: description || "",
+      category: category || "အခြား",
+      image: image || "",
+      sellerId: uid,
+      sellerName: sellerName || "အမည်မသိ",
+      createdAt: FieldValue.serverTimestamp(),
+    });
+    return res.json({ message: "အောင်မြင်ပါသည်", productId: productRef.id });
+  } catch (error) {
+    console.error("Product creation failed:", error);
+    return res.status(500).json({ error: "ပစ္စည်းတင်၍ မရပါ။" });
+  }
+});
+
+// ==========================================
+// EXISTING APIs (Blocks, Friends, Posts, Chats, etc.)
+// ==========================================
 app.get("/api/blocks", requireFirebaseUser, async (req, res) => {
   const userId = req.firebaseUser.uid;
   try {
@@ -527,17 +578,13 @@ app.post("/api/chats/open", requireFirebaseUser, async (req, res) => {
 });
 
 app.post("/api/groups/community", requireFirebaseUser, async (req, res) => {
-  console.log("=== Group Creation Request Received ===");
   const uid = req.firebaseUser.uid;
-  console.log("User ID:", uid);
-  
   const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
   const bannerUrl = typeof req.body?.bannerUrl === "string"
     ? req.body.bannerUrl.trim()
     : "";
 
   if (name.length === 0 || name.length > 60) {
-    console.log("Error: Invalid name length");
     return res.status(400).json({ error: "Group အမည် မမှန်ကန်ပါ။" });
   }
   if (
@@ -545,7 +592,6 @@ app.post("/api/groups/community", requireFirebaseUser, async (req, res) => {
     (!bannerUrl.startsWith("https://") ||
       !bannerUrl.includes(`/users/${uid}/banner/`))
   ) {
-    console.log("Error: Invalid banner URL");
     return res.status(400).json({ error: "Group banner ပုံ မမှန်ကန်ပါ။" });
   }
 
@@ -558,7 +604,6 @@ app.post("/api/groups/community", requireFirebaseUser, async (req, res) => {
       memberIds: [uid],
       createdAt: FieldValue.serverTimestamp(),
     });
-    console.log("Group created successfully with ID:", groupRef.id);
     return res.json({ groupId: groupRef.id });
   } catch (error) {
     console.error("Community group creation failed:", error);
@@ -1009,7 +1054,6 @@ app.put(
   },
 );
 
-// Existing Suka AI endpoint.
 app.post("/api/ai-chat", async (req, res) => {
   try {
     const { mode, messages } = req.body;

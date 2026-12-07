@@ -1,6 +1,12 @@
+import 'dart:io';
+import 'dart:convert';
 import 'package:flutter/material.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:http/http.dart' as http;
+
+// ====== သင့် Render Backend URL ကို ဒီမှာ ထည့်ပါ ======
+const String backendBaseUrl = 'https://sukachat-backend.onrender.com'; 
 
 class ShopScreenPage extends StatefulWidget {
   const ShopScreenPage({super.key});
@@ -16,6 +22,7 @@ class _ShopScreenPageState extends State<ShopScreenPage> {
   String? _error;
   List<dynamic> _products = [];
 
+  // အမျိုးအစားများ
   final List<String> _categories = [
     'အားလုံး',
     'အဝတ်အထည်',
@@ -37,22 +44,25 @@ class _ShopScreenPageState extends State<ShopScreenPage> {
     super.dispose();
   }
 
-  // ====== Firestore မှ ပစ္စည်းစာရင်း ရယူခြင်း ======
+  // Backend (Render) မှ ပစ္စည်းစာရင်း ရယူခြင်း
   Future<void> _fetchProducts() async {
     setState(() {
       _isLoading = true;
       _error = null;
     });
     try {
-      final snapshot = await FirebaseFirestore.instance
-          .collection('products')
-          .orderBy('createdAt', descending: true)
-          .get();
-          
-      setState(() {
-        _products = snapshot.docs.map((doc) => doc.data()).toList();
-        _isLoading = false;
-      });
+      // မှတ်ချက် - သင့် Backend မှာ /api/products ဆိုတဲ့ route ရှိဖို့ လိုပါတယ်
+      final response = await http.get(Uri.parse('$backendBaseUrl/api/products'));
+      
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body);
+        setState(() {
+          _products = data is List ? data : (data['products'] ?? []);
+          _isLoading = false;
+        });
+      } else {
+        throw Exception('Server မှ ဒေတာပြန်မပေးပါ (${response.statusCode})');
+      }
     } catch (e) {
       setState(() {
         _error = 'ပစ္စည်းများ ရယူရာတွင် မအောင်မြင်ပါ- $e';
@@ -61,7 +71,7 @@ class _ShopScreenPageState extends State<ShopScreenPage> {
     }
   }
 
-  // ====== ရှာဖွေမှု + အမျိုးအစား စစ်ထုတ်ခြင်း ======
+  // ရှာဖွေမှု + အမျိုးအစား စစ်ထုတ်ခြင်း
   List<dynamic> get _filteredProducts {
     return _products.where((p) {
       final name = (p['name'] ?? p['title'] ?? '').toString().toLowerCase();
@@ -83,19 +93,32 @@ class _ShopScreenPageState extends State<ShopScreenPage> {
           onRefresh: _fetchProducts,
           child: CustomScrollView(
             slivers: [
-              // ====== App Bar ======
+              // App Bar
               SliverAppBar(
                 floating: true,
                 snap: true,
                 elevation: 0,
                 backgroundColor: theme.scaffoldBackgroundColor,
-                title: const Text(
+                title: Text(
                   'ဈေးဆိုင်',
-                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 22),
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold, 
+                    fontSize: 22,
+                    color: theme.colorScheme.onSurface,
+                  ),
                 ),
+                actions: [
+                  IconButton(
+                    icon: Icon(Icons.shopping_cart_outlined, color: theme.colorScheme.onSurface),
+                    onPressed: () {
+                      // Cart page သို့ သွားရန် (နောက်မှ ထပ်ထည့်နိုင်ပါတယ်)
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                ],
               ),
 
-              // ====== ရှာဖွေမှု ဘား ======
+              // ရှာဖွေမှု ဘား
               SliverToBoxAdapter(
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
@@ -104,6 +127,7 @@ class _ShopScreenPageState extends State<ShopScreenPage> {
                     onChanged: (_) => setState(() {}),
                     decoration: InputDecoration(
                       hintText: 'ပစ္စည်းများ ရှာဖွေရန်...',
+                      hintStyle: TextStyle(color: theme.colorScheme.onSurfaceVariant),
                       prefixIcon: const Icon(Icons.search),
                       suffixIcon: _searchController.text.isNotEmpty
                           ? IconButton(
@@ -115,7 +139,7 @@ class _ShopScreenPageState extends State<ShopScreenPage> {
                             )
                           : null,
                       filled: true,
-                      fillColor: theme.cardColor,
+                      fillColor: theme.colorScheme.surfaceContainerHighest,
                       contentPadding: const EdgeInsets.symmetric(vertical: 0),
                       border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(14),
@@ -126,7 +150,7 @@ class _ShopScreenPageState extends State<ShopScreenPage> {
                 ),
               ),
 
-              // ====== အမျိုးအစား ခလုတ်များ ======
+              // အမျိုးအစား ခလုတ်များ
               SliverToBoxAdapter(
                 child: SizedBox(
                   height: 44,
@@ -144,12 +168,11 @@ class _ShopScreenPageState extends State<ShopScreenPage> {
                         onSelected: (_) =>
                             setState(() => _selectedCategory = cat),
                         labelStyle: TextStyle(
-                          color: selected ? Colors.white : null,
-                          fontWeight:
-                              selected ? FontWeight.w600 : FontWeight.normal,
+                          color: selected ? theme.colorScheme.onPrimary : theme.colorScheme.onSurface,
+                          fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
                         ),
                         selectedColor: theme.colorScheme.primary,
-                        backgroundColor: theme.cardColor,
+                        backgroundColor: theme.colorScheme.surfaceContainerHighest,
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(20),
                           side: BorderSide.none,
@@ -162,7 +185,7 @@ class _ShopScreenPageState extends State<ShopScreenPage> {
 
               const SliverToBoxAdapter(child: SizedBox(height: 12)),
 
-              // ====== ပစ္စည်းစာရင်း / အခြေအနေများ ======
+              // ပစ္စည်းစာရင်း / အခြေအနေများ
               if (_isLoading)
                 const SliverFillRemaining(
                   child: Center(child: CircularProgressIndicator()),
@@ -173,8 +196,7 @@ class _ShopScreenPageState extends State<ShopScreenPage> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Icon(Icons.cloud_off,
-                            size: 56, color: theme.disabledColor),
+                        Icon(Icons.cloud_off, size: 56, color: theme.disabledColor),
                         const SizedBox(height: 12),
                         Text(_error!, textAlign: TextAlign.center),
                         const SizedBox(height: 12),
@@ -192,8 +214,7 @@ class _ShopScreenPageState extends State<ShopScreenPage> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Icon(Icons.shopping_bag_outlined,
-                            size: 56, color: theme.disabledColor),
+                        Icon(Icons.shopping_bag_outlined, size: 56, color: theme.disabledColor),
                         const SizedBox(height: 12),
                         const Text('ပစ္စည်း မတွေ့ပါ'),
                       ],
@@ -204,17 +225,16 @@ class _ShopScreenPageState extends State<ShopScreenPage> {
                 SliverPadding(
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
                   sliver: SliverGrid(
-                    gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
+                    gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                       crossAxisCount: 2,
-                      mainAxisSpacing: 14,
-                      crossAxisSpacing: 14,
-                      childAspectRatio: 0.72,
+                      mainAxisSpacing: 16,
+                      crossAxisSpacing: 16,
+                      childAspectRatio: 0.68, // Card အချိုးအစား
                     ),
                     delegate: SliverChildBuilderDelegate(
                       (context, index) {
                         final product = _filteredProducts[index];
-                        return _ProductCard(
+                        return _ModernProductCard(
                           product: product,
                           onTap: () => _onProductTap(product),
                         );
@@ -228,16 +248,14 @@ class _ShopScreenPageState extends State<ShopScreenPage> {
         ),
       ),
 
-      // ====== "ပစ္စည်းတင်ရန်" Floating Action Button ======
+      // "ပစ္စည်းတင်ရန်" Floating Action Button
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () async {
-          // ပစ္စည်းတင်တဲ့ စာမျက်နှာကို ခေါ်သွားပါ
           await Navigator.push(
             context,
             MaterialPageRoute(builder: (_) => const AddProductScreen()),
           );
-          // ပြန်လာရင် စာရင်းကို refresh လုပ်ပါ
-          _fetchProducts();
+          _fetchProducts(); // ပြန်လာရင် Refresh လုပ်မယ်
         },
         icon: const Icon(Icons.add),
         label: const Text('ပစ္စည်းတင်ရန်'),
@@ -255,26 +273,25 @@ class _ShopScreenPageState extends State<ShopScreenPage> {
   }
 }
 
-// ================== ပစ္စည်း ကတ် (Product Card) ==================
-class _ProductCard extends StatelessWidget {
+// ================== ခေတ်မီ ပစ္စည်းကတ် (Modern Product Card) ==================
+class _ModernProductCard extends StatelessWidget {
   final dynamic product;
   final VoidCallback onTap;
 
-  const _ProductCard({required this.product, required this.onTap});
+  const _ModernProductCard({required this.product, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final imageUrl = (product['image'] ?? product['imageUrl'] ?? '').toString();
-    final name =
-        (product['name'] ?? product['title'] ?? 'အမည်မသိပစ္စည်း').toString();
+    final name = (product['name'] ?? product['title'] ?? 'အမည်မသိပစ္စည်း').toString();
     final price = product['price'] ?? 0;
-    final seller = (product['sellerName'] ?? product['seller_name'] ?? '')
-        .toString();
+    final seller = (product['sellerName'] ?? product['seller_name'] ?? '').toString();
 
     return Card(
       clipBehavior: Clip.antiAlias,
-      elevation: 0,
+      elevation: 2,
+      shadowColor: Colors.black26,
       color: theme.cardColor,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       child: InkWell(
@@ -283,7 +300,7 @@ class _ProductCard extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Expanded(
-              flex: 5,
+              flex: 6,
               child: Stack(
                 fit: StackFit.expand,
                 children: [
@@ -299,16 +316,14 @@ class _ProductCard extends StatelessWidget {
                       top: 8,
                       left: 8,
                       child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 3),
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                         decoration: BoxDecoration(
-                          color: Colors.black.withOpacity(0.55),
+                          color: Colors.black.withOpacity(0.6),
                           borderRadius: BorderRadius.circular(8),
                         ),
                         child: Text(
                           product['category'].toString(),
-                          style: const TextStyle(
-                              color: Colors.white, fontSize: 10),
+                          style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
                         ),
                       ),
                     ),
@@ -316,7 +331,7 @@ class _ProductCard extends StatelessWidget {
               ),
             ),
             Expanded(
-              flex: 3,
+              flex: 4,
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
                 child: Column(
@@ -327,18 +342,22 @@ class _ProductCard extends StatelessWidget {
                       name,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          fontWeight: FontWeight.w600, fontSize: 13),
+                      style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
                     ),
                     if (seller.isNotEmpty)
-                      Text(
-                        seller,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: theme.disabledColor,
-                        ),
+                      Row(
+                        children: [
+                          Icon(Icons.storefront, size: 12, color: theme.disabledColor),
+                          const SizedBox(width: 4),
+                          Expanded(
+                            child: Text(
+                              seller,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 11, color: theme.disabledColor),
+                            ),
+                          ),
+                        ],
                       ),
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -350,13 +369,12 @@ class _ProductCard extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontWeight: FontWeight.bold,
-                              fontSize: 14,
+                              fontSize: 15,
                               color: theme.colorScheme.primary,
                             ),
                           ),
                         ),
-                        Icon(Icons.favorite_border,
-                            size: 18, color: theme.disabledColor),
+                        Icon(Icons.favorite_border, size: 18, color: theme.disabledColor),
                       ],
                     ),
                   ],
@@ -371,9 +389,8 @@ class _ProductCard extends StatelessWidget {
 
   Widget _imagePlaceholder(ThemeData theme) {
     return Container(
-      color: theme.disabledColor.withOpacity(0.1),
-      child: Icon(Icons.image_outlined,
-          size: 40, color: theme.disabledColor),
+      color: theme.colorScheme.surfaceContainerHighest,
+      child: Icon(Icons.image_not_supported_outlined, size: 40, color: theme.disabledColor),
     );
   }
 }
@@ -388,15 +405,18 @@ class _ProductDetailPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final imageUrl = (product['image'] ?? product['imageUrl'] ?? '').toString();
-    final name =
-        (product['name'] ?? product['title'] ?? 'အမည်မသိပစ္စည်း').toString();
+    final name = (product['name'] ?? product['title'] ?? 'အမည်မသိပစ္စည်း').toString();
     final price = product['price'] ?? 0;
     final description = (product['description'] ?? 'ဖော်ပြချက် မရှိပါ').toString();
-    final seller = (product['sellerName'] ?? product['seller_name'] ?? '')
-        .toString();
+    final seller = (product['sellerName'] ?? product['seller_name'] ?? '').toString();
 
     return Scaffold(
-      appBar: AppBar(title: const Text('ပစ္စည်းအသေးစိတ်')),
+      appBar: AppBar(
+        title: const Text('ပစ္စည်းအသေးစိတ်'),
+        actions: [
+          IconButton(onPressed: () {}, icon: const Icon(Icons.share_outlined)),
+        ],
+      ),
       body: ListView(
         children: [
           AspectRatio(
@@ -404,14 +424,12 @@ class _ProductDetailPage extends StatelessWidget {
             child: imageUrl.isNotEmpty
                 ? Image.network(imageUrl, fit: BoxFit.cover,
                     errorBuilder: (_, __, ___) => Container(
-                          color: theme.disabledColor.withOpacity(0.1),
-                          child: Icon(Icons.image_outlined,
-                              size: 60, color: theme.disabledColor),
+                          color: theme.colorScheme.surfaceContainerHighest,
+                          child: Icon(Icons.image_not_supported_outlined, size: 60, color: theme.disabledColor),
                         ))
                 : Container(
-                    color: theme.disabledColor.withOpacity(0.1),
-                    child: Icon(Icons.image_outlined,
-                        size: 60, color: theme.disabledColor),
+                    color: theme.colorScheme.surfaceContainerHighest,
+                    child: Icon(Icons.image_not_supported_outlined, size: 60, color: theme.disabledColor),
                   ),
           ),
           Padding(
@@ -419,32 +437,45 @@ class _ProductDetailPage extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(name,
-                    style: const TextStyle(
-                        fontSize: 20, fontWeight: FontWeight.bold)),
+                Text(name, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
                 const SizedBox(height: 8),
                 Text('$price ကျပ်',
-                    style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                        color: theme.colorScheme.primary)),
-                if (seller.isNotEmpty) ...[
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Icon(Icons.storefront,
-                          size: 16, color: theme.disabledColor),
-                      const SizedBox(width: 4),
-                      Text(seller,
-                          style: TextStyle(color: theme.disabledColor)),
-                    ],
+                    style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: theme.colorScheme.primary)),
+                const SizedBox(height: 12),
+                if (seller.isNotEmpty)
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.surfaceContainerHighest,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Row(
+                      children: [
+                        CircleAvatar(
+                          backgroundColor: theme.colorScheme.primary,
+                          child: Text(seller[0].toUpperCase(), style: TextStyle(color: theme.colorScheme.onPrimary)),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(seller, style: const TextStyle(fontWeight: FontWeight.bold)),
+                              Text('ရောင်းချသူ', style: TextStyle(fontSize: 12, color: theme.disabledColor)),
+                            ],
+                          ),
+                        ),
+                        OutlinedButton(
+                          onPressed: () {},
+                          child: const Text('ဆက်သွယ်ရန်'),
+                        ),
+                      ],
+                    ),
                   ),
-                ],
                 const Divider(height: 32),
-                const Text('ဖော်ပြချက်',
-                    style: TextStyle(fontWeight: FontWeight.w600)),
+                const Text('ဖော်ပြချက်', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
                 const SizedBox(height: 8),
-                Text(description, style: const TextStyle(height: 1.5)),
+                Text(description, style: const TextStyle(height: 1.5, fontSize: 15)),
               ],
             ),
           ),
@@ -456,28 +487,17 @@ class _ProductDetailPage extends StatelessWidget {
           child: Row(
             children: [
               Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: () {},
-                  icon: const Icon(Icons.chat_bubble_outline),
-                  label: const Text('ဆက်သွယ်ရန်'),
-                  style: OutlinedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
                 child: FilledButton.icon(
                   onPressed: () {
                     ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                          content: Text('စျေးခြင်းထဲ ထည့်ရန် ချိတ်ဆက်ရန် လိုအပ်ပါသည်')),
+                      const SnackBar(content: Text('စျေးခြင်းထဲ ထည့်ရန် ချိတ်ဆက်ရန် လိုအပ်ပါသည်')),
                     );
                   },
                   icon: const Icon(Icons.shopping_cart_outlined),
                   label: const Text('စျေးခြင်းထဲထည့်'),
                   style: FilledButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    padding: const EdgeInsets.symmetric(vertical: 16),
+                    textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                   ),
                 ),
               ),
@@ -489,7 +509,7 @@ class _ProductDetailPage extends StatelessWidget {
   }
 }
 
-// ================== ပစ္စည်းတင်သည့် စာမျက်နှာ (Add Product) ==================
+// ================== ပစ္စည်းတင်သည့် စာမျက်နှာ (R2 Upload ပါဝင်) ==================
 class AddProductScreen extends StatefulWidget {
   const AddProductScreen({super.key});
 
@@ -501,10 +521,10 @@ class _AddProductScreenState extends State<AddProductScreen> {
   final _nameController = TextEditingController();
   final _priceController = TextEditingController();
   final _descController = TextEditingController();
-  final _imageController = TextEditingController();
   
   String _selectedCategory = 'အခြား';
   bool _isLoading = false;
+  File? _pickedImage;
 
   final List<String> _categories = [
     'အဝတ်အထည်',
@@ -514,6 +534,71 @@ class _AddProductScreenState extends State<AddProductScreen> {
     'အခြား',
   ];
 
+  // ဖုန်းထဲမှ ပုံရွေးချယ်ခြင်း
+  Future<void> _pickImage() async {
+    final picker = ImagePicker();
+    final pickedFile = await picker.pickImage(source: ImageSource.gallery, imageQuality: 80);
+    if (pickedFile != null) {
+      setState(() {
+        _pickedImage = File(pickedFile.path);
+      });
+    }
+  }
+
+  // 🟢 R2 သို့ ပုံတင်ပြီး Public URL ရယူသည့် Function
+  Future<String?> _uploadImageToR2(File imageFile) async {
+    try {
+      final user = FirebaseAuth.instance.currentUser;
+      if (user == null) throw Exception("အကောင့်ဝင်ထားဖို့ လိုပါတယ်");
+      
+      final token = await user.getIdToken();
+
+      // ၁။ Backend ဆီက Presigned URL တောင်းခံခြင်း
+      final presignResponse = await http.post(
+        Uri.parse('$backendBaseUrl/api/storage/presign'),
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $token',
+        },
+        body: jsonEncode({
+          'category': 'product', // သင့် server.js ထဲက uploadPolicies နဲ့ ကိုက်ညီရပါမယ်
+          'contentType': 'image/jpeg',
+          'size': await imageFile.length(),
+        }),
+      );
+
+      if (presignResponse.statusCode != 200) {
+        throw Exception('Presigned URL ရယူမရပါ- ${presignResponse.body}');
+      }
+
+      final presignData = jsonDecode(presignResponse.body);
+      final String uploadUrl = presignData['uploadUrl'];
+      final String publicUrl = presignData['publicUrl'];
+
+      // ၂။ ရလာတဲ့ Presigned URL ကို သုံးပြီး R2 ဆီ တိုက်ရိုက် ပုံတင်ခြင်း
+      final uploadRequest = http.Request('PUT', Uri.parse(uploadUrl));
+      uploadRequest.headers['Content-Type'] = 'image/jpeg';
+      uploadRequest.bodyBytes = await imageFile.readAsBytes();
+
+      final uploadResponse = await uploadRequest.send();
+      
+      if (uploadResponse.statusCode == 200) {
+        return publicUrl; // အောင်မြင်ရင် လင့်ခ်ပြန်ပေးမယ်
+      } else {
+        throw Exception('ပုံတင်မရပါ- ${uploadResponse.statusCode}');
+      }
+    } catch (e) {
+      print('R2 Upload Error: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('ပုံတင်ရာတွင် အမှားရှိပါသည်- $e')),
+        );
+      }
+      return null;
+    }
+  }
+
+  // 🟢 Backend ဆီသို့ ပစ္စည်းအချက်အလက် ပို့သိမ်းခြင်း
   Future<void> _submitProduct() async {
     if (_nameController.text.isEmpty || _priceController.text.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -527,23 +612,46 @@ class _AddProductScreenState extends State<AddProductScreen> {
       final user = FirebaseAuth.instance.currentUser;
       if (user == null) throw Exception("အကောင့်ဝင်ထားဖို့ လိုပါတယ်");
 
-      // Firestore ထဲသို့ ဒေတာသိမ်းခြင်း
-      await FirebaseFirestore.instance.collection('products').add({
-        'name': _nameController.text.trim(),
-        'price': double.tryParse(_priceController.text.trim()) ?? 0,
-        'description': _descController.text.trim(),
-        'category': _selectedCategory,
-        'image': _imageController.text.trim(), // ပုံ Link ထည့်ရန်
-        'sellerId': user.uid,
-        'sellerName': user.email ?? 'အမည်မသိ',
-        'createdAt': FieldValue.serverTimestamp(),
-      });
+      String imageUrl = '';
+      
+      // ပုံရွေးထားရင် R2 ကို အရင်တင်မယ်
+      if (_pickedImage != null) {
+        final uploadedUrl = await _uploadImageToR2(_pickedImage!);
+        if (uploadedUrl == null) {
+          throw Exception("ပုံတင်ခြင်း မအောင်မြင်လို့ ပစ္စည်းမတင်နိုင်ပါ");
+        }
+        imageUrl = uploadedUrl;
+      }
 
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('ပစ္စည်း တင်ခြင်း အောင်မြင်ပါသည်')),
-        );
-        Navigator.pop(context); // ပင်မစာမျက်နှာကို ပြန်သွားရန်
+      final token = await user.getIdToken();
+      
+      // 🟢 Backend API ဆီသို့ ပစ္စည်းအချက်အလက် ပို့ခြင်း
+      final response = await http.post(
+        Uri.parse('$backendBaseUrl/api/products'),
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $token',
+        },
+        body: jsonEncode({
+          'name': _nameController.text.trim(),
+          'price': double.tryParse(_priceController.text.trim()) ?? 0,
+          'description': _descController.text.trim(),
+          'category': _selectedCategory,
+          'image': imageUrl, 
+          'sellerId': user.uid,
+          'sellerName': user.displayName ?? user.email ?? 'အမည်မသိ',
+        }),
+      );
+
+      if (response.statusCode == 200 || response.statusCode == 201) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('ပစ္စည်း တင်ခြင်း အောင်မြင်ပါသည်')),
+          );
+          Navigator.pop(context); // ပင်မစာမျက်နှာကို ပြန်သွားရန်
+        }
+      } else {
+        throw Exception('ပစ္စည်းတင်မရပါ - ${response.body}');
       }
     } catch (e) {
       if (mounted) {
@@ -558,16 +666,44 @@ class _AddProductScreenState extends State<AddProductScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
     return Scaffold(
       appBar: AppBar(title: const Text('ပစ္စည်း တင်ရန်')),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          // ပုံရွေးချယ်သည့် နေရာ
+          GestureDetector(
+            onTap: _pickImage,
+            child: Container(
+              height: 180,
+              width: double.infinity,
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(12),
+                image: _pickedImage != null
+                    ? DecorationImage(image: FileImage(_pickedImage!), fit: BoxFit.cover)
+                    : null,
+              ),
+              child: _pickedImage == null
+                  ? Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(Icons.add_photo_alternate_outlined, size: 48, color: theme.disabledColor),
+                        const SizedBox(height: 8),
+                        Text('ပစ္စည်းပုံ ထည့်ရန်', style: TextStyle(color: theme.disabledColor)),
+                      ],
+                    )
+                  : null,
+            ),
+          ),
+          const SizedBox(height: 20),
           TextField(
             controller: _nameController,
             decoration: const InputDecoration(
               labelText: 'ပစ္စည်းအမည်',
               border: OutlineInputBorder(),
+              prefixIcon: Icon(Icons.shopping_bag_outlined),
             ),
           ),
           const SizedBox(height: 16),
@@ -577,6 +713,7 @@ class _AddProductScreenState extends State<AddProductScreen> {
             decoration: const InputDecoration(
               labelText: 'ဈေးနှုန်း (ကျပ်)',
               border: OutlineInputBorder(),
+              prefixIcon: Icon(Icons.attach_money),
             ),
           ),
           const SizedBox(height: 16),
@@ -585,6 +722,7 @@ class _AddProductScreenState extends State<AddProductScreen> {
             decoration: const InputDecoration(
               labelText: 'အမျိုးအစား',
               border: OutlineInputBorder(),
+              prefixIcon: Icon(Icons.category_outlined),
             ),
             items: _categories.map((cat) {
               return DropdownMenuItem(value: cat, child: Text(cat));
@@ -595,19 +733,12 @@ class _AddProductScreenState extends State<AddProductScreen> {
           ),
           const SizedBox(height: 16),
           TextField(
-            controller: _imageController,
-            decoration: const InputDecoration(
-              labelText: 'ပုံ Link (URL)',
-              border: OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 16),
-          TextField(
             controller: _descController,
             maxLines: 4,
             decoration: const InputDecoration(
               labelText: 'ဖော်ပြချက်',
               border: OutlineInputBorder(),
+              alignLabelWithHint: true,
             ),
           ),
           const SizedBox(height: 24),
@@ -617,8 +748,9 @@ class _AddProductScreenState extends State<AddProductScreen> {
                   onPressed: _submitProduct,
                   style: ElevatedButton.styleFrom(
                     padding: const EdgeInsets.symmetric(vertical: 16),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                   ),
-                  child: const Text('တင်မည်', style: TextStyle(fontSize: 16)),
+                  child: const Text('ပစ္စည်းတင်မည်', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
                 ),
         ],
       ),
